@@ -188,7 +188,6 @@ where
                     if !request_complete {
                         self.responses.push_front(response);
                     }
-                    if matches!(self.stream, Wire::Raw(_)) { return Ok(None); }
                 }
                 Poll::Ready(Err(_)) => {
                     // we need to keep paging through the rest of the messages even if the receiver's hung up
