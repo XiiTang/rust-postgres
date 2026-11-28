@@ -238,6 +238,14 @@ behind the same backpressure. Tests are
 `native_eof_classifies_a_full_reply_before_publishing`.
 Boundless's `postgresql::exchange::Session::handle` is the single production
 caller of the progress-observed entry.
+When Boundless retires a session for memory, its driver keeps the COPY
+terminator's flush proof with a selected active FATAL. A classified idle
+FATAL still belongs to the physical session when a preceding Reply's
+projection refuses. The finite remainder supplies terminal control. The
+driver may discard ordinary frames whose SQL effects it has yet to classify.
+These policies use the existing callback, raw frames and flush observer.
+Driver regressions are `active_fatal_keeps_the_copy_terminator_flush_proof`
+and `an_owed_row_can_refuse_after_the_classified_idle_peer_end`.
 [Upstream connection](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connection.rs#L128-L156) ·
 [Upstream channel](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/client.rs#L89-L101).
 
@@ -246,8 +254,12 @@ caller of the progress-observed entry.
 Upstream encodes startup and authentication into its startup buffer and
 collects notices and parameters when they are read. Budgeted startup
 admits its outbound encoding and copied metadata before allocation.
-The caller retains its own authentication output through encoding. The
-startup owns the copied cancel key until handoff to the caller's fixed
+The caller retains its own authentication output through encoding and funds
+SCRAM engine output before growth, keeping the allocation with the token
+across the blocking handoff. The fork encodes that output under its existing
+independent charge. The `scram_continuation_refuses_at_the_engine_output_boundary`
+regression covers engine output admission in Boundless.
+Startup owns the copied cancel key until handoff to the caller's fixed
 session provision. A funded ErrorResponse leaves startup as a terminal
 frame, so refusal of its optional decoded report cannot replace the
 server's known rejection. Standard startup still produces DbError.
