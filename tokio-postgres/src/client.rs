@@ -754,7 +754,11 @@ impl Client {
         // driver delivers individual funded frames, so allow a bounded number
         // in custody before waiting on the consumer. This makes a peer end
         // observable when delivery of an earlier item is blocked.
-        let buffered = if progress.is_some() { 32 } else { 1 };
+        let buffered = if progress.is_some() {
+            crate::raw::RESPONSE_BUFFER
+        } else {
+            1
+        };
         let (writer, receiver) = crate::raw::writer(initial, progress);
         let responses = self
             .inner

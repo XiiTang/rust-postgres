@@ -45,6 +45,10 @@ pub trait Budget: Send + Sync {
     fn reserve(&self, bytes: usize) -> io::Result<Box<dyn FrameCharge>>;
 }
 
+/// Parameter to the response channel for a progress-observed raw exchange.
+/// Its single sender has one additional slot.
+pub const RESPONSE_BUFFER: usize = 32;
+
 /// A budgeted raw event. Clones share the received frame.
 #[derive(Clone)]
 pub struct RawEvent(pub(crate) Arc<Message>);
