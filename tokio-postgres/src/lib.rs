@@ -177,6 +177,7 @@ mod portal;
 mod prepare;
 mod query;
 pub mod raw;
+mod raw_wire;
 pub mod row;
 mod simple_query;
 #[cfg(feature = "runtime")]
@@ -237,6 +238,8 @@ impl Notification {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AsyncMessage {
+    /// An event from a budgeted raw connection, still owning the read frame.
+    Raw(postgres_protocol::message::backend::Message),
     /// A notice.
     ///
     /// Notices use the same format as errors, but aren't "errors" per-se.

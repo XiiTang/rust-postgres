@@ -27,6 +27,33 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
+use crate::raw_wire::{RawWire, Wire};
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+/// The owner of a checked handle to one newly allocated frame's bytes.
+pub trait FrameCharge: Send + Sync {
+    /// Hand process coverage to the Rust allocation after construction.
+    fn allocated(&mut self);
+}
+
+/// Admission supplied by the application owning this connection.
+pub trait Budget: Send + Sync {
+    /// Acquire backing before allocating and polling the frame body.
+    fn reserve(&self, bytes: usize) -> io::Result<Box<dyn FrameCharge>>;
+}
+
+/// Wire facts of one raw exchange, surviving loss of its writer.
+#[derive(Clone, Default)]
+pub struct WriteProgress(Arc<AtomicU8>);
+
+impl WriteProgress {
+    /// At least one byte was accepted by the transport.
+    pub fn wrote(&self) -> bool { self.0.load(Ordering::Acquire) & 1 != 0 }
+    /// The caller's designated last message was written and flushed.
+    pub fn flushed(&self) -> bool { self.0.load(Ordering::Acquire) & 2 != 0 }
+    pub(crate) fn started(&self) { self.0.fetch_or(1, Ordering::Release); }
+    pub(crate) fn final_flushed(&self) { self.0.fetch_or(2, Ordering::Release); }
+}
 
 /// What a raw connection's startup sends and how it bounds what it reads.
 #[derive(Debug, Clone)]
@@ -140,7 +167,7 @@ pub struct StartupFailure {
 /// which its callers classify as I/O; this one keeps a malformed message a
 /// parse error, as the connection's reads do through `read_error`.
 struct Reader<S> {
-    inner: Framed<MaybeTlsStream<S, NoTlsStream>, PostgresCodec>,
+    inner: Wire<MaybeTlsStream<S, NoTlsStream>>,
     buf: BackendMessages,
 }
 
@@ -184,6 +211,22 @@ pub async fn connect_raw_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    connect_raw_inner(stream, config, authenticate, None).await
+}
+
+/// Start a raw connection whose frontend buffers are written directly and
+/// whose backend framing asks the caller for each new backing.
+pub async fn connect_raw_budgeted<S>(
+    stream: S, config: &RawConfig, authenticate: &mut dyn Authenticate, budget: Arc<dyn Budget>,
+) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
+where S: AsyncRead + AsyncWrite + Unpin {
+    connect_raw_inner(stream, config, authenticate, Some(budget)).await
+}
+
+async fn connect_raw_inner<S>(
+    stream: S, config: &RawConfig, authenticate: &mut dyn Authenticate, budget: Option<Arc<dyn Budget>>,
+) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
+where S: AsyncRead + AsyncWrite + Unpin {
     let mut notices = Vec::new();
     let mut retained = Retained {
         bytes: 0,
@@ -191,7 +234,7 @@ where
         parameters: Vec::new(),
         max_parameters: config.max_parameters,
     };
-    match start(stream, config, authenticate, &mut retained, &mut notices).await {
+    match start(stream, config, authenticate, &mut retained, &mut notices, budget).await {
         Ok((client, connection, process_id, secret_key)) => Ok((
             client,
             connection,
@@ -218,15 +261,16 @@ async fn start<S>(
     authenticate: &mut dyn Authenticate,
     retained: &mut Retained,
     notices: &mut Vec<DbError>,
+    budget: Option<Arc<dyn Budget>>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, i32, Vec<u8>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut reader = Reader {
-        inner: Framed::new(
-            MaybeTlsStream::Raw(stream),
-            PostgresCodec::new(config.max_message),
-        ),
+        inner: match budget {
+            Some(budget) => Wire::Raw(RawWire::new(MaybeTlsStream::Raw(stream), config.max_message, budget)),
+            None => Wire::Standard(Framed::new(MaybeTlsStream::Raw(stream), PostgresCodec::new(config.max_message))),
+        },
         buf: BackendMessages::empty(),
     };
     let mut parameters = vec![("client_encoding", "UTF8")];
@@ -410,12 +454,15 @@ impl Retained {
     }
 }
 
-pub(crate) fn writer(initial: Bytes) -> (RawWriter, RawReceiver) {
+pub(crate) fn writer(initial: Bytes, progress: Option<WriteProgress>) -> (RawWriter, RawReceiver) {
     let (sender, rest) = mpsc::channel(0);
     (
-        RawWriter { sender },
+        RawWriter { sender, progress: progress.clone() },
         RawReceiver {
-            initial: Some(FrontendMessage::Raw(initial)),
+            initial: Some(match progress {
+                Some(progress) => FrontendMessage::Tracked(initial, progress, false),
+                None => FrontendMessage::Raw(initial),
+            }),
             rest,
         },
     )
@@ -424,12 +471,22 @@ pub(crate) fn writer(initial: Bytes) -> (RawWriter, RawReceiver) {
 /// Writes what follows a raw exchange's initial messages: CopyData,
 /// CopyDone, CopyFail or Sync. Each waits until the connection takes it.
 pub struct RawWriter {
-    sender: mpsc::Sender<Bytes>,
+    sender: mpsc::Sender<FrontendMessage>,
+    progress: Option<WriteProgress>,
 }
 
 impl RawWriter {
     /// Writes `messages`, one or more frontend messages.
     pub async fn send(&mut self, messages: Bytes) -> Result<(), Error> {
+        self.send_final(messages, false).await
+    }
+
+    /// Mark the write whose flush confirms a caller's completed send.
+    pub async fn send_final(&mut self, messages: Bytes, final_write: bool) -> Result<(), Error> {
+        let messages = match &self.progress {
+            Some(progress) => FrontendMessage::Tracked(messages, progress.clone(), final_write),
+            None => FrontendMessage::Raw(messages),
+        };
         self.sender
             .send(messages)
             .await
@@ -441,7 +498,7 @@ impl RawWriter {
 #[doc(hidden)]
 pub struct RawReceiver {
     initial: Option<FrontendMessage>,
-    rest: mpsc::Receiver<Bytes>,
+    rest: mpsc::Receiver<FrontendMessage>,
 }
 
 impl Stream for RawReceiver {
@@ -451,9 +508,7 @@ impl Stream for RawReceiver {
         if let Some(initial) = self.initial.take() {
             return Poll::Ready(Some(initial));
         }
-        self.rest
-            .poll_next_unpin(cx)
-            .map(|messages| messages.map(FrontendMessage::Raw))
+        self.rest.poll_next_unpin(cx)
     }
 }
 

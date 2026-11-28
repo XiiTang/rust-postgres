@@ -48,7 +48,6 @@ impl Header {
             return Ok(None);
         }
 
-        let tag = buf[0];
         let len = BigEndian::read_i32(&buf[1..]);
 
         if len < 4 {
@@ -135,11 +134,20 @@ impl Message {
             return Ok(None);
         }
 
-        let mut buf = Buffer {
-            bytes: buf.split_to(total_len).freeze(),
-            idx: 5,
-        };
+        Self::parse_frame(buf.split_to(total_len).freeze()).map(Some)
+    }
 
+    /// Parse one complete owned frame. Any parsed view retains the frame's
+    /// backing, including a caller's storage owner attached to its Bytes.
+    pub fn parse_frame(frame: Bytes) -> io::Result<Message> {
+        let header = Header::parse(&frame)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete message header")
+        })?;
+        if frame.len() != header.len() as usize + 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete message"));
+        }
+        let tag = header.tag();
+        let mut buf = Buffer { bytes: frame, idx: 5 };
         let message = match tag {
             PARSE_COMPLETE_TAG => Message::ParseComplete,
             BIND_COMPLETE_TAG => Message::BindComplete,
@@ -302,7 +310,7 @@ impl Message {
             ));
         }
 
-        Ok(Some(message))
+        Ok(message)
     }
 }
 

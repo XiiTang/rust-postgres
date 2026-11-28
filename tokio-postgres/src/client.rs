@@ -729,7 +729,24 @@ impl Client {
         &self,
         initial: bytes::Bytes,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
-        let (writer, receiver) = crate::raw::writer(initial);
+        self.exchange_inner(initial, None)
+    }
+
+    /// Start a raw exchange with a transport write observer.
+    pub fn exchange_with_progress(
+        &self,
+        initial: bytes::Bytes,
+        progress: crate::raw::WriteProgress,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        self.exchange_inner(initial, Some(progress))
+    }
+
+    fn exchange_inner(
+        &self,
+        initial: bytes::Bytes,
+        progress: Option<crate::raw::WriteProgress>,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        let (writer, receiver) = crate::raw::writer(initial, progress);
         let responses = self.inner.send(RequestMessages::Raw(receiver))?;
         Ok((
             writer,

@@ -1,4 +1,4 @@
-use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, PostgresCodec, read_error};
+use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, read_error};
 use crate::copy_in::CopyInReceiver;
 use crate::error::DbError;
 use crate::maybe_tls_stream::MaybeTlsStream;
@@ -16,7 +16,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::Framed;
+use crate::raw_wire::Wire;
 
 pub enum RequestMessages {
     Single(FrontendMessage),
@@ -52,7 +52,7 @@ enum State {
 /// occurred, or because its associated `Client` has dropped and all outstanding work has completed.
 #[must_use = "futures do nothing unless polled"]
 pub struct Connection<S, T> {
-    stream: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
+    stream: Wire<MaybeTlsStream<S, T>>,
     /// The latest value of each parameter status; a raw connection keeps
     /// none, leaving them to its caller.
     parameters: Option<HashMap<String, String>>,
@@ -69,7 +69,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     pub(crate) fn new(
-        stream: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
+        stream: Wire<MaybeTlsStream<S, T>>,
         pending_responses: VecDeque<BackendMessage>,
         parameters: Option<HashMap<String, String>>,
         receiver: mpsc::UnboundedReceiver<Request>,
@@ -129,6 +129,9 @@ where
                     if self.responses.front().is_some_and(|response| response.raw) {
                         (messages, false)
                     } else {
+                        if matches!(self.stream, Wire::Raw(_)) {
+                            return message.map(AsyncMessage::Raw).map(Some).ok_or_else(Error::unexpected_message);
+                        }
                         match message {
                             Some(Message::NoticeResponse(body)) => {
                                 let error =
@@ -151,6 +154,9 @@ where
                     return Ok(Some(AsyncMessage::Notice(error)));
                 }
                 BackendMessage::Async(Message::NotificationResponse(body)) => {
+                    if matches!(self.stream, Wire::Raw(_)) {
+                        return Ok(Some(AsyncMessage::Raw(Message::NotificationResponse(body))));
+                    }
                     let notification = Notification {
                         process_id: body.process_id(),
                         channel: body.channel().map_err(Error::parse)?.to_string(),
@@ -168,6 +174,9 @@ where
             let mut response = match self.responses.pop_front() {
                 Some(response) => response,
                 None => match messages.next().map_err(Error::parse)? {
+                    Some(Message::ErrorResponse(error)) if matches!(self.stream, Wire::Raw(_)) => {
+                        return Ok(Some(AsyncMessage::Raw(Message::ErrorResponse(error))));
+                    }
                     Some(Message::ErrorResponse(error)) => return Err(Error::db(error)),
                     _ => return Err(Error::unexpected_message()),
                 },
@@ -179,6 +188,7 @@ where
                     if !request_complete {
                         self.responses.push_front(response);
                     }
+                    if matches!(self.stream, Wire::Raw(_)) { return Ok(None); }
                 }
                 Poll::Ready(Err(_)) => {
                     // we need to keep paging through the rest of the messages even if the receiver's hung up
