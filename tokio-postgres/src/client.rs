@@ -98,7 +98,11 @@ pub struct InnerClient {
 
 impl InnerClient {
     pub fn send(&self, messages: RequestMessages) -> Result<Responses, Error> {
-        let (sender, receiver) = mpsc::channel(1);
+        self.send_bounded(messages, 1)
+    }
+
+    fn send_bounded(&self, messages: RequestMessages, buffered: usize) -> Result<Responses, Error> {
+        let (sender, receiver) = mpsc::channel(buffered);
         let request = Request { messages, sender };
         self.sender
             .unbounded_send(request)
@@ -746,8 +750,15 @@ impl Client {
         initial: bytes::Bytes,
         progress: Option<crate::raw::WriteProgress>,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        // Framed delivers groups of already buffered messages. The budgeted
+        // driver delivers individual funded frames, so allow a bounded number
+        // in custody before waiting on the consumer. This makes a peer end
+        // observable when delivery of an earlier item is blocked.
+        let buffered = if progress.is_some() { 32 } else { 1 };
         let (writer, receiver) = crate::raw::writer(initial, progress);
-        let responses = self.inner.send(RequestMessages::Raw(receiver))?;
+        let responses = self
+            .inner
+            .send_bounded(RequestMessages::Raw(receiver), buffered)?;
         Ok((
             writer,
             crate::raw::RawResponses::new(responses.into_receiver()),
