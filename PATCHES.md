@@ -196,3 +196,53 @@ keeps those behaviors. The additional raw entry disposes of the existing
 writer if the application closes the connection. It does not send a replacement
 write or start retry or cleanup policy. Boundless covers the allocation,
 original COPY write, refusal and first end in its scripted peer tests.
+
+#### Checked framing and shared frame views
+
+Upstream's Framed read reserve grows the aggregate input buffer before
+the PostgreSQL codec can check its contents. The budgeted raw reader uses
+the same header validation and reads just the admitted frame. A leased
+Bytes owner extends the charge through the last native or retained view.
+Standard connect and decoding keep Framed. The Boundless regression cases
+are `full_native_queue_leaves_the_next_terminal_frame_unread` and
+`funded_fatal_frame_keeps_peer_end_when_full_projection_cannot_fit`.
+The existing retained-raw-result test covers session backing independently.
+
+#### Direct frontend writes
+
+Upstream's encoder copies native frontend bytes into Framed's own output
+buffer. The checked path writes the funded Bytes in order. A partial write
+advances only its own offset. The original final flush proves COPY sent.
+Disposal stops that write without substituting another request or flush.
+`dispatched_copy_is_not_retried_after_retained_data_refusal` covers the
+flushed branch. `readable_idle_fatal_prevents_queued_sql_from_reaching_peer`
+covers a queued request that an already readable server error stops.
+
+#### Native terminal and queue custody
+
+Upstream returns an idle DbError before polling writes, and delivers groups
+of buffered responses to a channel with one parameter slot and one slot
+for the sender. The checked path returns the funded idle ErrorResponse at
+that same terminal return, and sizes its single-frame FIFO at 32 parameter
+slots plus one for its sender. The consumer can own one further frame.
+The response sender must have room before the next read begins. That
+removes the complete pending-frame owner on this path, so dropping the
+connection can discard only a partial frame. An async event can wait
+behind the same backpressure. Tests are
+`readable_idle_fatal_prevents_queued_sql_from_reaching_peer`,
+`full_native_queue_leaves_the_next_terminal_frame_unread`,
+`description_refused_after_eof_selects_one_typed_cause` and the existing
+`native_eof_classifies_a_full_reply_before_publishing`.
+
+#### Startup admission
+
+Upstream encodes startup and authentication into its startup buffer and
+collects notices and parameters when they are read. Budgeted startup
+admits its outbound encoding and copied metadata before allocation.
+The caller retains its own authentication output through encoding. The
+startup owns the copied cancel key until handoff to the caller's fixed
+session provision. A funded ErrorResponse leaves startup as a terminal
+frame, so refusal of its optional decoded report cannot replace the
+server's known rejection. Standard startup still produces DbError.
+`startup_keeps_authentication_rejection_when_report_projection_refuses`
+and the real PostgreSQL authentication/SCRAM cases qualify this boundary.

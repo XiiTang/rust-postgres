@@ -484,11 +484,16 @@ where
 
     let mut process_id = 0;
     let mut secret_key = Vec::new();
+    let mut key_memory = None;
     loop {
         match reader.next().await? {
             Message::BackendKeyData(body) => {
                 process_id = body.process_id();
-                secret_key = body.secret_key_bytes().to_vec();
+                let key = body.secret_key_bytes();
+                let mut next = retained.prepare(key.len())?;
+                secret_key = key.to_vec();
+                allocated(&mut next);
+                key_memory = next;
             }
             Message::ParameterStatus(body) => retained.parameter(&body)?,
             Message::NoticeResponse(body) => retained.notice(&body, notices)?,
@@ -498,6 +503,7 @@ where
         }
     }
 
+    retained.kept(key_memory);
     let (sender, receiver) = mpsc::unbounded();
     let first_word = secret_key
         .get(..4)
