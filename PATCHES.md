@@ -206,7 +206,9 @@ Bytes owner extends the charge through the last native or retained view.
 Standard connect and decoding keep Framed. The Boundless regression cases
 are `full_native_queue_leaves_the_next_terminal_frame_unread` and
 `funded_fatal_frame_keeps_peer_end_when_full_projection_cannot_fit`.
-The existing retained-raw-result test covers session backing independently.
+`native_last_owner_keeps_block` checks that a DataRow view retains the
+frame debit after the client, connection and response receiver are gone.
+[Upstream codec](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs#L50-L93).
 
 #### Direct frontend writes
 
@@ -217,6 +219,7 @@ Disposal stops that write without substituting another request or flush.
 `dispatched_copy_is_not_retried_after_retained_data_refusal` covers the
 flushed branch. `readable_idle_fatal_prevents_queued_sql_from_reaching_peer`
 covers a queued request that an already readable server error stops.
+[Upstream encoder](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs#L38-L46).
 
 #### Native terminal and queue custody
 
@@ -233,6 +236,10 @@ behind the same backpressure. Tests are
 `full_native_queue_leaves_the_next_terminal_frame_unread`,
 `description_refused_after_eof_selects_one_typed_cause` and the existing
 `native_eof_classifies_a_full_reply_before_publishing`.
+Boundless's `postgresql::exchange::Session::handle` is the single production
+caller of the progress-observed entry.
+[Upstream connection](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connection.rs#L128-L156) ·
+[Upstream channel](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/client.rs#L89-L101).
 
 #### Startup admission
 
@@ -246,3 +253,5 @@ frame, so refusal of its optional decoded report cannot replace the
 server's known rejection. Standard startup still produces DbError.
 `startup_keeps_authentication_rejection_when_report_projection_refuses`
 and the real PostgreSQL authentication/SCRAM cases qualify this boundary.
+[Upstream startup](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L119-L168) ·
+[Upstream retention](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L310-L342).
