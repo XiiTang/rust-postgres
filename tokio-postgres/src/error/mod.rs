@@ -481,6 +481,22 @@ struct ErrorInner {
 /// An error communicating with the Postgres server.
 pub struct Error(Box<ErrorInner>);
 
+struct RawDbError(ErrorResponseBody);
+
+impl fmt::Debug for RawDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RawDbError")
+    }
+}
+
+impl fmt::Display for RawDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server ErrorResponse")
+    }
+}
+
+impl error::Error for RawDbError {}
+
 impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("Error")
@@ -538,6 +554,13 @@ impl Error {
         self.source().and_then(|e| e.downcast_ref::<DbError>())
     }
 
+    /// The original funded server error from budgeted raw I/O.
+    pub fn as_raw_db_error(&self) -> Option<&ErrorResponseBody> {
+        self.source()
+            .and_then(|e| e.downcast_ref::<RawDbError>())
+            .map(|e| &e.0)
+    }
+
     /// What kind of failure this is.
     pub fn kind(&self) -> ErrorKind {
         match self.0.kind {
@@ -582,6 +605,10 @@ impl Error {
             Ok(e) => Error::new(Kind::Db, Some(Box::new(e))),
             Err(e) => Error::new(Kind::Parse, Some(Box::new(e))),
         }
+    }
+
+    pub(crate) fn raw_db(error: ErrorResponseBody) -> Error {
+        Error::new(Kind::Db, Some(Box::new(RawDbError(error))))
     }
 
     pub(crate) fn parse(e: io::Error) -> Error {

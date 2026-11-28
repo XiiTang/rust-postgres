@@ -106,6 +106,14 @@ where
         }
 
         loop {
+            // A complete funded frame must have a receiver before reading it.
+            // Stopping the stream can then discard only a partial frame.
+            if matches!(self.stream, Wire::Raw(_))
+                && let Some(response) = self.responses.front_mut()
+                && response.sender.poll_ready(cx).is_pending()
+            {
+                return Ok(None);
+            }
             let message = match self.poll_response(cx)? {
                 Poll::Ready(Some(message)) => message,
                 Poll::Ready(None) => return Err(Error::closed()),
@@ -184,9 +192,7 @@ where
                 Some(response) => response,
                 None => match messages.next().map_err(Error::parse)? {
                     Some(Message::ErrorResponse(error)) if matches!(self.stream, Wire::Raw(_)) => {
-                        return Ok(Some(AsyncMessage::Raw(crate::raw::RawEvent(
-                            std::sync::Arc::new(Message::ErrorResponse(error)),
-                        ))));
+                        return Err(Error::raw_db(error));
                     }
                     Some(Message::ErrorResponse(error)) => return Err(Error::db(error)),
                     _ => return Err(Error::unexpected_message()),

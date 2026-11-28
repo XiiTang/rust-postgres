@@ -435,7 +435,7 @@ where
                 let Message::ErrorResponse(body) = message else {
                     unreachable!()
                 };
-                return Err(retained.error(body)?);
+                return Err(retained.error(body));
             }
             _ => return Err(Error::unexpected_message()),
         };
@@ -493,7 +493,7 @@ where
             Message::ParameterStatus(body) => retained.parameter(&body)?,
             Message::NoticeResponse(body) => retained.notice(&body, notices)?,
             Message::ReadyForQuery(_) => break,
-            Message::ErrorResponse(body) => return Err(retained.error(body)?),
+            Message::ErrorResponse(body) => return Err(retained.error(body)),
             _ => return Err(Error::unexpected_message()),
         }
     }
@@ -526,19 +526,12 @@ struct Retained {
 }
 
 impl Retained {
-    fn error(
-        &mut self,
-        body: postgres_protocol::message::backend::ErrorResponseBody,
-    ) -> Result<Error, Error> {
-        let bytes = report_bytes(body.fields())?;
-        let charge = self.prepare(
-            bytes
-                .saturating_mul(4)
-                .saturating_add(std::mem::size_of::<DbError>()),
-        )?;
-        let error = Error::db(body);
-        self.kept(charge);
-        Ok(error)
+    fn error(&self, body: postgres_protocol::message::backend::ErrorResponseBody) -> Error {
+        if self.budget.is_some() {
+            Error::raw_db(body)
+        } else {
+            Error::db(body)
+        }
     }
     fn keep(&mut self, bytes: usize) -> Result<(), Error> {
         let retained = self.bytes.saturating_add(bytes);
