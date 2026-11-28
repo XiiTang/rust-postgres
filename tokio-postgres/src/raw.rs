@@ -145,16 +145,16 @@ pub enum AuthenticationResponse {
     /// Nothing is sent.
     None,
     /// A PasswordMessage carrying these bytes.
-    Password(Vec<u8>),
+    Password(Bytes),
     /// A SASLInitialResponse.
     SaslInitial {
         /// The chosen mechanism.
         mechanism: String,
         /// The client's first message.
-        data: Vec<u8>,
+        data: Bytes,
     },
     /// A SASLResponse.
-    Sasl(Vec<u8>),
+    Sasl(Bytes),
 }
 
 /// A boxed error an authenticator returns.

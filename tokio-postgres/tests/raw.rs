@@ -82,7 +82,7 @@ impl Authenticate for Recorder {
             self.requests.push(format!("{request:?}"));
             Ok(match request {
                 AuthenticationRequest::Md5Password { .. } => {
-                    AuthenticationResponse::Password(b"md5digest".to_vec())
+                    AuthenticationResponse::Password(Bytes::from_static(b"md5digest"))
                 }
                 _ => AuthenticationResponse::None,
             })

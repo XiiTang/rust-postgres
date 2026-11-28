@@ -306,3 +306,16 @@ Regression: `a_funded_version_frame_can_end_startup_with_no_projection_room`
 covers empty and nonempty lists at the fork's raw boundary. Boundless
 `version_refusal_survives_optional_projection_pressure` observes the typed
 selection with omitted evidence and the separate unadmitted-frame failure.
+
+
+### Move the callback's authentication response to the raw writer
+
+The raw callbacks pass response backing as `Bytes`. Boundless can therefore
+move its capped zeroizing password or SCRAM token to the encoder and keep the
+same owner while that backing is needed. The raw writer sizes and admits its
+independent encoded frame as before. Upstream `connect_raw::authenticate`
+constructs and encodes answers itself and has no callback token to hand off.
+[Upstream authentication](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs).
+The raw startup regression still checks its MD5 callback response on the wire.
+Boundless's cleartext and SCRAM peer cases check admitted complete frames and
+refusals before any partial response.
