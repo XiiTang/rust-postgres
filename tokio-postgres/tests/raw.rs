@@ -188,6 +188,62 @@ async fn negotiate_protocol_version_ends_the_startup() {
 }
 
 #[tokio::test]
+async fn a_funded_version_frame_can_end_startup_with_no_projection_room() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_postgres::raw::{Budget, FrameCharge, connect_raw_budgeted};
+
+    struct Capacity(AtomicUsize);
+    #[derive(Debug)]
+    struct Charge;
+    impl FrameCharge for Charge {
+        fn allocated(&mut self) {}
+    }
+    impl Budget for Capacity {
+        fn reserve(&self, _: usize) -> std::io::Result<Box<dyn FrameCharge>> {
+            self.0
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .map_err(|_| std::io::Error::other("no room for another allocation"))?;
+            Ok(Box::new(Charge))
+        }
+    }
+
+    for option in [None, Some("_pq_.unsupported")] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            read_startup(&mut peer).await;
+            let mut body = (3u32 << 16).to_be_bytes().to_vec();
+            body.extend_from_slice(&i32::from(option.is_some()).to_be_bytes());
+            if let Some(option) = option {
+                body.extend(cstr(option));
+            }
+            peer.write_all(&message(b'v', &body)).await.unwrap();
+        });
+        // This setup buys the outgoing StartupMessage and the complete
+        // version frame. Optional projection has no allocation available.
+        let failed = connect_raw_budgeted(
+            client,
+            &config(2, 4096),
+            &mut Recorder::default(),
+            Arc::new(Capacity(AtomicUsize::new(2))),
+        )
+        .await
+        .err()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(failed.error.kind(), ErrorKind::ProtocolVersion);
+        let version = failed.error.as_raw_protocol_version().unwrap();
+        assert_eq!(version.body().newest_minor_version(), 0);
+        assert_eq!(version.option_count, usize::from(option.is_some()));
+        assert_eq!(version.option_bytes, option.map_or(0, str::len));
+        use fallible_iterator::FallibleIterator;
+        assert_eq!(version.body().options().next().unwrap(), option);
+    }
+}
+
+#[tokio::test]
 async fn a_message_longer_than_the_maximum_is_refused_from_its_header() {
     let (client_side, mut peer) = tokio::io::duplex(1 << 16);
     let server = tokio::spawn(async move {

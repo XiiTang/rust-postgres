@@ -284,3 +284,25 @@ last frame view, dispatched COPY, and startup admission cases above.
 The Linux fork Clippy run `rt-56f7c61c11c44089bed65a9fc831b9d9` passed.
 The COPY regression covers the final flush and absence of a replay. A partial
 TLS write followed by refusal was outside these fixtures.
+
+
+### Keep the funded NegotiateProtocolVersion frame
+
+The budgeted raw path validated the startup options, then reserved a second
+allocation for a vector of owned strings. Even an empty lower-version response
+could lose its version failure to a local admission refusal. Pass the existing
+`NegotiateProtocolVersionBody` to the error, with its minor version and the
+validated option count and text size. It retains the shared frame until the
+caller has classified the failure and attempted its optional projection.
+`connect_raw_with` still returns its owned `ProtocolVersionUnsupported`.
+
+Upstream's ordinary startup takes an unexpected backend message as
+`unexpected_message` at the authentication choice. It has neither a
+caller-funded frame nor this raw negotiation error. [Upstream authentication](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs).
+The fork's role remains framing and borrowed validation. Boundless chooses
+the version or protocol refusal and funds the user-facing option evidence.
+
+Regression: `a_funded_version_frame_can_end_startup_with_no_projection_room`
+covers empty and nonempty lists at the fork's raw boundary. Boundless
+`version_refusal_survives_optional_projection_pressure` observes the typed
+selection with omitted evidence and the separate unadmitted-frame failure.

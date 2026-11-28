@@ -1,7 +1,9 @@
 //! Errors.
 
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::message::backend::{ErrorFields, ErrorResponseBody, NegotiateProtocolVersionBody};
+use postgres_protocol::message::backend::{
+    ErrorFields, ErrorResponseBody, NegotiateProtocolVersionBody,
+};
 use std::error::{self, Error as _Error};
 use std::fmt;
 use std::io;
@@ -453,7 +455,11 @@ impl fmt::Debug for RawProtocolVersion {
 
 impl fmt::Display for RawProtocolVersion {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(fmt, "server supports protocol 3.{} at most", self.body.newest_minor_version())
+        write!(
+            fmt,
+            "server supports protocol 3.{} at most",
+            self.body.newest_minor_version()
+        )
     }
 }
 
@@ -695,9 +701,14 @@ impl Error {
         option_count: usize,
         option_bytes: usize,
     ) -> Error {
-        Error::new(Kind::ProtocolVersion, Some(Box::new(RawProtocolVersion {
-            body, option_count, option_bytes,
-        })))
+        Error::new(
+            Kind::ProtocolVersion,
+            Some(Box::new(RawProtocolVersion {
+                body,
+                option_count,
+                option_bytes,
+            })),
+        )
     }
 
     pub(crate) fn protocol_version(e: ProtocolVersionUnsupported) -> Error {
