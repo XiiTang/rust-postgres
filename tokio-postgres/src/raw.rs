@@ -417,6 +417,9 @@ where
                     count += 1;
                     bytes = bytes.saturating_add(option.len());
                 }
+                if retained.budget.is_some() {
+                    return Err(Error::raw_protocol_version(body, count, bytes));
+                }
                 let bytes =
                     bytes.saturating_add(count.saturating_mul(std::mem::size_of::<String>()));
                 let charge = retained.prepare(bytes)?;

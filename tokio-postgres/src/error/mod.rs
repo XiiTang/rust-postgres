@@ -1,7 +1,7 @@
 //! Errors.
 
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::message::backend::{ErrorFields, ErrorResponseBody};
+use postgres_protocol::message::backend::{ErrorFields, ErrorResponseBody, NegotiateProtocolVersionBody};
 use std::error::{self, Error as _Error};
 use std::fmt;
 use std::io;
@@ -426,6 +426,39 @@ impl fmt::Display for ProtocolVersionUnsupported {
 
 impl error::Error for ProtocolVersionUnsupported {}
 
+/// Parsed version facts and their already funded raw frame.
+pub struct RawProtocolVersion {
+    body: NegotiateProtocolVersionBody,
+    /// Number of validated unrecognized protocol options.
+    pub option_count: usize,
+    /// Total text bytes of the validated options.
+    pub option_bytes: usize,
+}
+
+impl RawProtocolVersion {
+    /// The validated message. Its option iterator lends text from the frame.
+    pub fn body(&self) -> &NegotiateProtocolVersionBody {
+        &self.body
+    }
+}
+
+impl fmt::Debug for RawProtocolVersion {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("RawProtocolVersion")
+            .field("newest_minor_version", &self.body.newest_minor_version())
+            .field("option_count", &self.option_count)
+            .finish()
+    }
+}
+
+impl fmt::Display for RawProtocolVersion {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(fmt, "server supports protocol 3.{} at most", self.body.newest_minor_version())
+    }
+}
+
+impl error::Error for RawProtocolVersion {}
+
 /// What kind of failure an [`Error`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -443,7 +476,7 @@ pub enum ErrorKind {
     /// Authentication failed; the cause is the authenticator's error.
     Authentication,
     /// The server sent NegotiateProtocolVersion; the cause is a
-    /// [`ProtocolVersionUnsupported`].
+    /// [`ProtocolVersionUnsupported`] or a budgeted [`RawProtocolVersion`].
     ProtocolVersion,
     /// Any other failure.
     Other,
@@ -561,6 +594,11 @@ impl Error {
             .map(|e| &e.0)
     }
 
+    /// The original funded version negotiation from budgeted raw I/O.
+    pub fn as_raw_protocol_version(&self) -> Option<&RawProtocolVersion> {
+        self.source().and_then(|e| e.downcast_ref())
+    }
+
     /// What kind of failure this is.
     pub fn kind(&self) -> ErrorKind {
         match self.0.kind {
@@ -650,6 +688,16 @@ impl Error {
 
     pub(crate) fn authentication(e: Box<dyn error::Error + Sync + Send>) -> Error {
         Error::new(Kind::Authentication, Some(e))
+    }
+
+    pub(crate) fn raw_protocol_version(
+        body: NegotiateProtocolVersionBody,
+        option_count: usize,
+        option_bytes: usize,
+    ) -> Error {
+        Error::new(Kind::ProtocolVersion, Some(Box::new(RawProtocolVersion {
+            body, option_count, option_bytes,
+        })))
     }
 
     pub(crate) fn protocol_version(e: ProtocolVersionUnsupported) -> Error {
