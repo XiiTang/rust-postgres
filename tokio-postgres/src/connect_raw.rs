@@ -122,7 +122,12 @@ where
         process_id,
         secret_key,
     );
-    let connection = Connection::new(crate::raw_wire::Wire::Standard(stream.inner), stream.delayed, Some(parameters), receiver);
+    let connection = Connection::new(
+        crate::raw_wire::Wire::Standard(stream.inner),
+        stream.delayed,
+        Some(parameters),
+        receiver,
+    );
 
     Ok((client, connection))
 }

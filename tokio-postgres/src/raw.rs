@@ -12,6 +12,7 @@ use crate::error::{
     DbError, ProtocolVersionUnsupported, StartupTooLarge, StartupTooManyParameters,
 };
 use crate::maybe_tls_stream::MaybeTlsStream;
+use crate::raw_wire::{RawWire, Wire};
 use crate::tls::NoTlsStream;
 use crate::{Client, Connection, Error};
 use bytes::{Bytes, BytesMut};
@@ -24,14 +25,16 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
-use crate::raw_wire::{RawWire, Wire};
-use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 
 /// The owner of a checked handle to one newly allocated frame's bytes.
-pub trait FrameCharge: Send + Sync {
+pub trait FrameCharge: Send + Sync + std::fmt::Debug {
     /// Hand process coverage to the Rust allocation after construction.
     fn allocated(&mut self);
 }
@@ -42,17 +45,42 @@ pub trait Budget: Send + Sync {
     fn reserve(&self, bytes: usize) -> io::Result<Box<dyn FrameCharge>>;
 }
 
+/// A budgeted raw event. Clones share the received frame.
+#[derive(Clone)]
+pub struct RawEvent(pub(crate) Arc<Message>);
+
+impl RawEvent {
+    /// The decoded view, while this event keeps its original funded backing.
+    pub fn message(&self) -> &Message {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RawEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RawEvent")
+    }
+}
+
 /// Wire facts of one raw exchange, surviving loss of its writer.
 #[derive(Clone, Default)]
 pub struct WriteProgress(Arc<AtomicU8>);
 
 impl WriteProgress {
     /// At least one byte was accepted by the transport.
-    pub fn wrote(&self) -> bool { self.0.load(Ordering::Acquire) & 1 != 0 }
+    pub fn wrote(&self) -> bool {
+        self.0.load(Ordering::Acquire) & 1 != 0
+    }
     /// The caller's designated last message was written and flushed.
-    pub fn flushed(&self) -> bool { self.0.load(Ordering::Acquire) & 2 != 0 }
-    pub(crate) fn started(&self) { self.0.fetch_or(1, Ordering::Release); }
-    pub(crate) fn final_flushed(&self) { self.0.fetch_or(2, Ordering::Release); }
+    pub fn flushed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & 2 != 0
+    }
+    pub(crate) fn started(&self) {
+        self.0.fetch_or(1, Ordering::Release);
+    }
+    pub(crate) fn final_flushed(&self) {
+        self.0.fetch_or(2, Ordering::Release);
+    }
 }
 
 /// What a raw connection's startup sends and how it bounds what it reads.
@@ -149,6 +177,7 @@ pub struct Startup {
     pub parameters: Vec<(String, String)>,
     /// Each NoticeResponse, in order.
     pub notices: Vec<DbError>,
+    _backing: Vec<Box<dyn FrameCharge>>,
 }
 
 /// A startup that failed, with what the server reported before it failed.
@@ -161,6 +190,7 @@ pub struct StartupFailure {
     pub parameters: Vec<(String, String)>,
     /// Each NoticeResponse kept before the failure, in order.
     pub notices: Vec<DbError>,
+    _backing: Vec<Box<dyn FrameCharge>>,
 }
 
 /// The startup's reader. Upstream's `StartupStream` yields `io::Result`,
@@ -217,24 +247,45 @@ where
 /// Start a raw connection whose frontend buffers are written directly and
 /// whose backend framing asks the caller for each new backing.
 pub async fn connect_raw_budgeted<S>(
-    stream: S, config: &RawConfig, authenticate: &mut dyn Authenticate, budget: Arc<dyn Budget>,
+    stream: S,
+    config: &RawConfig,
+    authenticate: &mut dyn Authenticate,
+    budget: Arc<dyn Budget>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
-where S: AsyncRead + AsyncWrite + Unpin {
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     connect_raw_inner(stream, config, authenticate, Some(budget)).await
 }
 
 async fn connect_raw_inner<S>(
-    stream: S, config: &RawConfig, authenticate: &mut dyn Authenticate, budget: Option<Arc<dyn Budget>>,
+    stream: S,
+    config: &RawConfig,
+    authenticate: &mut dyn Authenticate,
+    budget: Option<Arc<dyn Budget>>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
-where S: AsyncRead + AsyncWrite + Unpin {
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut notices = Vec::new();
     let mut retained = Retained {
         bytes: 0,
         maximum: config.max_retained,
         parameters: Vec::new(),
         max_parameters: config.max_parameters,
+        budget: budget.clone(),
+        backing: Vec::new(),
     };
-    match start(stream, config, authenticate, &mut retained, &mut notices, budget).await {
+    match start(
+        stream,
+        config,
+        authenticate,
+        &mut retained,
+        &mut notices,
+        budget,
+    )
+    .await
+    {
         Ok((client, connection, process_id, secret_key)) => Ok((
             client,
             connection,
@@ -243,12 +294,14 @@ where S: AsyncRead + AsyncWrite + Unpin {
                 secret_key,
                 parameters: retained.parameters,
                 notices,
+                _backing: retained.backing,
             },
         )),
         Err(error) => Err(StartupFailure {
             error,
             parameters: retained.parameters,
             notices,
+            _backing: retained.backing,
         }),
     }
 }
@@ -268,8 +321,15 @@ where
 {
     let mut reader = Reader {
         inner: match budget {
-            Some(budget) => Wire::Raw(RawWire::new(MaybeTlsStream::Raw(stream), config.max_message, budget)),
-            None => Wire::Standard(Framed::new(MaybeTlsStream::Raw(stream), PostgresCodec::new(config.max_message))),
+            Some(budget) => Wire::Raw(RawWire::new(
+                MaybeTlsStream::Raw(stream),
+                config.max_message,
+                budget,
+            )),
+            None => Wire::Standard(Framed::new(
+                MaybeTlsStream::Raw(stream),
+                PostgresCodec::new(config.max_message),
+            )),
         },
         buf: BackendMessages::empty(),
     };
@@ -326,8 +386,7 @@ where
                 }));
             }
             Message::NoticeResponse(body) => {
-                retained.notice(body)?;
-                notices.push(DbError::parse(&mut body.fields()).map_err(Error::parse)?);
+                retained.notice(&body, notices)?;
                 continue;
             }
             Message::ErrorResponse(_) => {
@@ -374,10 +433,7 @@ where
                 secret_key = body.secret_key_bytes().to_vec();
             }
             Message::ParameterStatus(body) => retained.parameter(&body)?,
-            Message::NoticeResponse(body) => {
-                retained.notice(&body)?;
-                notices.push(DbError::parse(&mut body.fields()).map_err(Error::parse)?)
-            }
+            Message::NoticeResponse(body) => retained.notice(&body, notices)?,
             Message::ReadyForQuery(_) => break,
             Message::ErrorResponse(body) => return Err(Error::db(body)),
             _ => return Err(Error::unexpected_message()),
@@ -407,6 +463,8 @@ struct Retained {
     maximum: usize,
     parameters: Vec<(String, String)>,
     max_parameters: usize,
+    budget: Option<Arc<dyn Budget>>,
+    backing: Vec<Box<dyn FrameCharge>>,
 }
 
 impl Retained {
@@ -440,24 +498,56 @@ impl Retained {
             )));
         }
         self.keep(name.len() + value.len())?;
+        let charge =
+            self.prepare(name.len() + value.len() + 4 * std::mem::size_of::<(String, String)>())?;
         self.parameters.push((name.to_owned(), value.to_owned()));
+        self.kept(charge);
         Ok(())
     }
 
-    fn notice(&mut self, body: &NoticeResponseBody) -> Result<(), Error> {
+    fn notice(
+        &mut self,
+        body: &NoticeResponseBody,
+        notices: &mut Vec<DbError>,
+    ) -> Result<(), Error> {
         let mut bytes = 0;
         let mut fields = body.fields();
         while let Some(field) = fields.next().map_err(Error::parse)? {
             bytes += 1 + field.value_bytes().len();
         }
-        self.keep(bytes)
+        self.keep(bytes)?;
+        let charge = self.prepare(
+            bytes
+                .saturating_mul(4)
+                .saturating_add(4 * std::mem::size_of::<DbError>()),
+        )?;
+        notices.push(DbError::parse(&mut body.fields()).map_err(Error::parse)?);
+        self.kept(charge);
+        Ok(())
+    }
+
+    fn prepare(&self, bytes: usize) -> Result<Option<Box<dyn FrameCharge>>, Error> {
+        self.budget
+            .as_ref()
+            .map(|budget| budget.reserve(bytes + 128).map_err(Error::io))
+            .transpose()
+    }
+
+    fn kept(&mut self, charge: Option<Box<dyn FrameCharge>>) {
+        if let Some(mut charge) = charge {
+            charge.allocated();
+            self.backing.push(charge);
+        }
     }
 }
 
 pub(crate) fn writer(initial: Bytes, progress: Option<WriteProgress>) -> (RawWriter, RawReceiver) {
     let (sender, rest) = mpsc::channel(0);
     (
-        RawWriter { sender, progress: progress.clone() },
+        RawWriter {
+            sender,
+            progress: progress.clone(),
+        },
         RawReceiver {
             initial: Some(match progress {
                 Some(progress) => FrontendMessage::Tracked(initial, progress, false),

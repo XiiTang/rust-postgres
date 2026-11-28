@@ -34,7 +34,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<FrontendMessage> for Wire<S> {
         match &mut *self {
             Self::Standard(wire) => Pin::new(wire).poll_ready(cx),
             Self::Raw(wire) => {
-                if wire.write.is_none() { Poll::Ready(Ok(())) } else { wire.flush(cx) }
+                if wire.write.is_none() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    wire.flush(cx)
+                }
             }
         }
     }
@@ -50,10 +54,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<FrontendMessage> for Wire<S> {
                         (data, Some((progress, final_write)))
                     }
                     FrontendMessage::CopyData(_) => {
-                        return Err(io::Error::new(io::ErrorKind::Unsupported, "use the raw COPY writer"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "use the raw COPY writer",
+                        ));
                     }
                 };
-                wire.write = Some(Write { data, offset: 0, progress });
+                wire.write = Some(Write {
+                    data,
+                    offset: 0,
+                    progress,
+                });
                 Ok(())
             }
         }
@@ -83,7 +94,9 @@ struct Backing {
 }
 
 impl AsRef<[u8]> for Backing {
-    fn as_ref(&self) -> &[u8] { &self.bytes }
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 struct Write {
@@ -104,7 +117,15 @@ pub(crate) struct RawWire<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
     pub(crate) fn new(stream: S, maximum: usize, budget: Arc<dyn Budget>) -> Self {
-        Self { budget, maximum, stream, header: [0; 5], read: 0, frame: None, write: None }
+        Self {
+            budget,
+            maximum,
+            stream,
+            header: [0; 5],
+            read: 0,
+            frame: None,
+            write: None,
+        }
     }
 
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<BackendMessage>>> {
@@ -116,7 +137,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
                 return Poll::Ready(if self.read == 0 {
                     None
                 } else {
-                    Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial frame header")))
+                    Some(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "partial frame header",
+                    )))
                 });
             }
             self.read += length;
@@ -130,9 +154,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
             let mut bytes = vec![0; length].into_boxed_slice();
             bytes[..self.header.len()].copy_from_slice(&self.header);
             charge.allocated();
-            self.frame = Some(Backing { bytes, _charge: charge });
+            self.frame = Some(Backing {
+                bytes,
+                _charge: charge,
+            });
         }
-        let frame = self.frame.as_mut().expect("the frame has an admitted backing");
+        let frame = self
+            .frame
+            .as_mut()
+            .expect("the frame has an admitted backing");
         while self.read < length {
             let mut dst = ReadBuf::new(&mut frame.bytes[self.read..]);
             ready!(Pin::new(&mut self.stream).poll_read(cx, &mut dst))?;
@@ -153,10 +183,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
     fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(write) = &mut self.write {
             while write.offset != write.data.len() {
-                let count = ready!(Pin::new(&mut self.stream).poll_write(cx, &write.data[write.offset..]))?;
-                if count == 0 { return Poll::Ready(Err(io::ErrorKind::WriteZero.into())); }
+                let count =
+                    ready!(Pin::new(&mut self.stream).poll_write(cx, &write.data[write.offset..]))?;
+                if count == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
                 write.offset += count;
-                if let Some((progress, _)) = &write.progress { progress.started(); }
+                if let Some((progress, _)) = &write.progress {
+                    progress.started();
+                }
             }
         }
         ready!(Pin::new(&mut self.stream).poll_flush(cx))?;

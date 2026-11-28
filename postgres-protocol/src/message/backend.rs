@@ -144,10 +144,16 @@ impl Message {
             io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete message header")
         })?;
         if frame.len() != header.len() as usize + 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete message"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete message",
+            ));
         }
         let tag = header.tag();
-        let mut buf = Buffer { bytes: frame, idx: 5 };
+        let mut buf = Buffer {
+            bytes: frame,
+            idx: 5,
+        };
         let message = match tag {
             PARSE_COMPLETE_TAG => Message::ParseComplete,
             BIND_COMPLETE_TAG => Message::BindComplete,

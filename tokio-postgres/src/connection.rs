@@ -3,6 +3,7 @@ use crate::copy_in::CopyInReceiver;
 use crate::error::DbError;
 use crate::maybe_tls_stream::MaybeTlsStream;
 use crate::raw::RawReceiver;
+use crate::raw_wire::Wire;
 use crate::{AsyncMessage, Error, Notification};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
@@ -16,7 +17,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
-use crate::raw_wire::Wire;
 
 pub enum RequestMessages {
     Single(FrontendMessage),
@@ -130,7 +130,14 @@ where
                         (messages, false)
                     } else {
                         if matches!(self.stream, Wire::Raw(_)) {
-                            return message.map(AsyncMessage::Raw).map(Some).ok_or_else(Error::unexpected_message);
+                            return message
+                                .map(|message| {
+                                    AsyncMessage::Raw(crate::raw::RawEvent(std::sync::Arc::new(
+                                        message,
+                                    )))
+                                })
+                                .map(Some)
+                                .ok_or_else(Error::unexpected_message);
                         }
                         match message {
                             Some(Message::NoticeResponse(body)) => {
@@ -155,7 +162,9 @@ where
                 }
                 BackendMessage::Async(Message::NotificationResponse(body)) => {
                     if matches!(self.stream, Wire::Raw(_)) {
-                        return Ok(Some(AsyncMessage::Raw(Message::NotificationResponse(body))));
+                        return Ok(Some(AsyncMessage::Raw(crate::raw::RawEvent(
+                            std::sync::Arc::new(Message::NotificationResponse(body)),
+                        ))));
                     }
                     let notification = Notification {
                         process_id: body.process_id(),
@@ -175,7 +184,9 @@ where
                 Some(response) => response,
                 None => match messages.next().map_err(Error::parse)? {
                     Some(Message::ErrorResponse(error)) if matches!(self.stream, Wire::Raw(_)) => {
-                        return Ok(Some(AsyncMessage::Raw(Message::ErrorResponse(error))));
+                        return Ok(Some(AsyncMessage::Raw(crate::raw::RawEvent(
+                            std::sync::Arc::new(Message::ErrorResponse(error)),
+                        ))));
                     }
                     Some(Message::ErrorResponse(error)) => return Err(Error::db(error)),
                     _ => return Err(Error::unexpected_message()),

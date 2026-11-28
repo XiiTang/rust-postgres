@@ -180,3 +180,19 @@ CancelRequest controls in that module. network::failure's required-input adapter
 test checks nonempty versus zero-capacity reads once. Earlier native-change
 evidence at d5e0bbc0802725893a1f47b14eaa171f1b739532 passed on macOS arm64; the
 Boundless-only replacement is verified by the rebased integration run.
+### Fund raw PostgreSQL framing before allocation
+
+Boundless's PostgreSQL factory uses `raw::connect_raw_budgeted`. The raw
+reader reads the fixed header, checks the existing message limit, then asks
+its caller for the actual frame backing before reading the body. Views of a
+frame share the same allocation owner. Raw frontend bytes move to the writer
+without the copy into `Framed`'s encoder buffer. Actual transport progress
+keeps the original exchange identity through retirement. Startup metadata
+reserves its own backing before retention.
+
+Upstream reads and writes through `Framed`, grows its read backing on demand
+and puts outbound values into an encoder buffer. The ordinary upstream entry
+keeps those behaviors. The additional raw entry disposes of the existing
+writer if the application closes the connection. It does not send a replacement
+write or start retry or cleanup policy. Boundless covers the allocation,
+original COPY write, refusal and first end in its scripted peer tests.

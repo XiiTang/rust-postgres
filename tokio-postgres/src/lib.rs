@@ -239,7 +239,7 @@ impl Notification {
 #[non_exhaustive]
 pub enum AsyncMessage {
     /// An event from a budgeted raw connection, still owning the read frame.
-    Raw(postgres_protocol::message::backend::Message),
+    Raw(crate::raw::RawEvent),
     /// A notice.
     ///
     /// Notices use the same format as errors, but aren't "errors" per-se.

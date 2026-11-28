@@ -49,7 +49,10 @@ impl FallibleIterator for BackendMessages {
         };
         let length = header.len() as usize + 1;
         if length > self.0.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete frame group"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete frame group",
+            ));
         }
         backend::Message::parse_frame(self.0.split_to(length)).map(Some)
     }
@@ -96,7 +99,9 @@ impl Encoder<FrontendMessage> for PostgresCodec {
 
     fn encode(&mut self, item: FrontendMessage, dst: &mut BytesMut) -> io::Result<()> {
         match item {
-            FrontendMessage::Raw(buf) | FrontendMessage::Tracked(buf, _, _) => dst.extend_from_slice(&buf),
+            FrontendMessage::Raw(buf) | FrontendMessage::Tracked(buf, _, _) => {
+                dst.extend_from_slice(&buf)
+            }
             FrontendMessage::CopyData(data) => data.write(dst),
         }
 
@@ -192,7 +197,10 @@ pub(crate) fn raw_header(header: &[u8; 5], maximum: usize) -> io::Result<backend
         .expect("five bytes hold the header");
     let length = header.len() as usize + 1;
     if length > maximum {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, MessageTooLarge { length, maximum }));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            MessageTooLarge { length, maximum },
+        ));
     }
     Ok(header)
 }
