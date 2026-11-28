@@ -432,7 +432,7 @@ where
                 }));
             }
             Message::NoticeResponse(body) => {
-                retained.notice(&body, notices)?;
+                retained.notice(body, notices)?;
                 continue;
             }
             Message::ErrorResponse(_) => {
