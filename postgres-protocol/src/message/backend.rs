@@ -48,6 +48,7 @@ impl Header {
             return Ok(None);
         }
 
+        let tag = buf[0];
         let len = BigEndian::read_i32(&buf[1..]);
 
         if len < 4 {
@@ -117,7 +118,6 @@ impl Message {
             return Ok(None);
         }
 
-        let tag = buf[0];
         let len = (&buf[1..5]).read_u32::<BigEndian>().unwrap();
 
         if len < 4 {
