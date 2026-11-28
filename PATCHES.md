@@ -255,3 +255,14 @@ server's known rejection. Standard startup still produces DbError.
 and the real PostgreSQL authentication/SCRAM cases qualify this boundary.
 [Upstream startup](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L119-L168) ·
 [Upstream retention](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L310-L342).
+
+#### Qualification
+
+Boundless `5b96479f2` with fork runtime revision `dee2fab` passed the named
+regressions in the Windows module run `rt-663f8616294a4e3eb0d983fa6edd21f4`.
+The Linux real-peer run `rt-cb5f8eb633b343c998b17cec3f1cd57d` passed 141 cases
+each for PostgreSQL 18.6 and 16.15, including the idle terminal, bounded queue,
+last frame view, dispatched COPY, and startup admission cases above.
+The Linux fork Clippy run `rt-56f7c61c11c44089bed65a9fc831b9d9` passed.
+The COPY regression covers the final flush and absence of a replay. A partial
+TLS write followed by refusal was outside these fixtures.
