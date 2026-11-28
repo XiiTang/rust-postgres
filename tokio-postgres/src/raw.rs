@@ -333,21 +333,42 @@ where
         },
         buf: BackendMessages::empty(),
     };
-    let mut parameters = vec![("client_encoding", "UTF8")];
+    let startup_bytes = config
+        .parameters
+        .iter()
+        .fold(64usize, |bytes, (name, value)| {
+            bytes
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(2)
+        });
+    let startup_room = startup_bytes.saturating_add(
+        config
+            .parameters
+            .len()
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<(&str, &str)>()),
+    );
+    let mut startup_charge = retained.prepare(startup_room)?;
+    let mut parameters = Vec::with_capacity(config.parameters.len().saturating_add(1));
+    parameters.push(("client_encoding", "UTF8"));
     parameters.extend(
         config
             .parameters
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(startup_bytes);
     frontend::startup_message_with_version(config.minor_version, parameters, &mut buf)
         .map_err(Error::encode)?;
+    allocated(&mut startup_charge);
     reader.send(buf).await?;
+    drop(startup_charge);
 
     loop {
         let message = reader.next().await?;
         let mechanisms;
+        let mut mechanism_charge = None;
         let request = match &message {
             Message::AuthenticationOk => AuthenticationRequest::Ok,
             Message::AuthenticationCleartextPassword => AuthenticationRequest::CleartextPassword,
@@ -355,7 +376,16 @@ where
                 AuthenticationRequest::Md5Password { salt: body.salt() }
             }
             Message::AuthenticationSasl(body) => {
-                mechanisms = body.mechanisms().collect().map_err(Error::parse)?;
+                let count = body.mechanisms().count().map_err(Error::parse)?;
+                mechanism_charge =
+                    retained.prepare(count.saturating_mul(std::mem::size_of::<&str>()))?;
+                let mut list = Vec::with_capacity(count);
+                let mut source = body.mechanisms();
+                while let Some(mechanism) = source.next().map_err(Error::parse)? {
+                    list.push(mechanism);
+                }
+                allocated(&mut mechanism_charge);
+                mechanisms = list;
                 AuthenticationRequest::Sasl { mechanisms }
             }
             Message::AuthenticationSaslContinue(body) => {
@@ -376,13 +406,25 @@ where
                 method: "gss_continue",
             },
             Message::NegotiateProtocolVersion(body) => {
+                let mut options = body.options();
+                let mut count = 0usize;
+                let mut bytes = 0usize;
+                while let Some(option) = options.next().map_err(Error::parse)? {
+                    count += 1;
+                    bytes = bytes.saturating_add(option.len());
+                }
+                let bytes =
+                    bytes.saturating_add(count.saturating_mul(std::mem::size_of::<String>()));
+                let charge = retained.prepare(bytes)?;
+                let mut options = Vec::with_capacity(count);
+                let mut source = body.options();
+                while let Some(option) = source.next().map_err(Error::parse)? {
+                    options.push(option.to_owned());
+                }
+                retained.kept(charge);
                 return Err(Error::protocol_version(ProtocolVersionUnsupported {
                     newest_minor_version: body.newest_minor_version(),
-                    options: body
-                        .options()
-                        .map(|option| Ok(option.to_owned()))
-                        .collect()
-                        .map_err(Error::parse)?,
+                    options,
                 }));
             }
             Message::NoticeResponse(body) => {
@@ -393,7 +435,7 @@ where
                 let Message::ErrorResponse(body) = message else {
                     unreachable!()
                 };
-                return Err(Error::db(body));
+                return Err(retained.error(body)?);
             }
             _ => return Err(Error::unexpected_message()),
         };
@@ -402,7 +444,22 @@ where
             .authenticate(request)
             .await
             .map_err(Error::authentication)?;
-        let mut buf = BytesMut::new();
+        drop(mechanism_charge);
+        let response_bytes = match &response {
+            AuthenticationResponse::None => 0,
+            AuthenticationResponse::Password(password) => password.len().saturating_add(6),
+            AuthenticationResponse::SaslInitial { mechanism, data } => mechanism
+                .len()
+                .saturating_add(data.len())
+                .saturating_add(10),
+            AuthenticationResponse::Sasl(data) => data.len().saturating_add(5),
+        };
+        let mut response_charge = if response_bytes == 0 {
+            None
+        } else {
+            retained.prepare(response_bytes)?
+        };
+        let mut buf = BytesMut::with_capacity(response_bytes);
         match response {
             AuthenticationResponse::None => {}
             AuthenticationResponse::Password(password) => {
@@ -416,6 +473,7 @@ where
                 frontend::sasl_response(&data, &mut buf).map_err(Error::encode)?
             }
         }
+        allocated(&mut response_charge);
         if !buf.is_empty() {
             reader.send(buf).await?;
         }
@@ -435,7 +493,7 @@ where
             Message::ParameterStatus(body) => retained.parameter(&body)?,
             Message::NoticeResponse(body) => retained.notice(&body, notices)?,
             Message::ReadyForQuery(_) => break,
-            Message::ErrorResponse(body) => return Err(Error::db(body)),
+            Message::ErrorResponse(body) => return Err(retained.error(body)?),
             _ => return Err(Error::unexpected_message()),
         }
     }
@@ -468,6 +526,20 @@ struct Retained {
 }
 
 impl Retained {
+    fn error(
+        &mut self,
+        body: postgres_protocol::message::backend::ErrorResponseBody,
+    ) -> Result<Error, Error> {
+        let bytes = report_bytes(body.fields())?;
+        let charge = self.prepare(
+            bytes
+                .saturating_mul(4)
+                .saturating_add(std::mem::size_of::<DbError>()),
+        )?;
+        let error = Error::db(body);
+        self.kept(charge);
+        Ok(error)
+    }
     fn keep(&mut self, bytes: usize) -> Result<(), Error> {
         let retained = self.bytes.saturating_add(bytes);
         if retained > self.maximum {
@@ -510,11 +582,7 @@ impl Retained {
         body: &NoticeResponseBody,
         notices: &mut Vec<DbError>,
     ) -> Result<(), Error> {
-        let mut bytes = 0;
-        let mut fields = body.fields();
-        while let Some(field) = fields.next().map_err(Error::parse)? {
-            bytes += 1 + field.value_bytes().len();
-        }
+        let bytes = report_bytes(body.fields())?;
         self.keep(bytes)?;
         let charge = self.prepare(
             bytes
@@ -538,6 +606,22 @@ impl Retained {
             charge.allocated();
             self.backing.push(charge);
         }
+    }
+}
+
+fn report_bytes(
+    mut fields: postgres_protocol::message::backend::ErrorFields<'_>,
+) -> Result<usize, Error> {
+    let mut bytes = 0usize;
+    while let Some(field) = fields.next().map_err(Error::parse)? {
+        bytes = bytes.saturating_add(1 + field.value_bytes().len());
+    }
+    Ok(bytes)
+}
+
+fn allocated(charge: &mut Option<Box<dyn FrameCharge>>) {
+    if let Some(charge) = charge {
+        charge.allocated();
     }
 }
 
