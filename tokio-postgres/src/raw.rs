@@ -418,6 +418,9 @@ where
                     bytes = bytes.saturating_add(option.len());
                 }
                 if retained.budget.is_some() {
+                    let Message::NegotiateProtocolVersion(body) = message else {
+                        unreachable!("startup message matched above");
+                    };
                     return Err(Error::raw_protocol_version(body, count, bytes));
                 }
                 let bytes =
