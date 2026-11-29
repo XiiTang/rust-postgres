@@ -259,12 +259,16 @@ the driver's acceptance and drain owners.
 Upstream encodes startup and authentication into its startup buffer and
 collects notices and parameters when they are read. Budgeted startup
 admits its outbound encoding and copied metadata before allocation.
-The caller owns the SCRAM engine and its workspace through disposal, and
-funds the blocking input copy and output token on their own lifetimes.
-The fork encodes that output under its existing independent charge.
-These Boundless duties are exercised in
-`scram_workspace_stays_debited_while_waiting_for_server_final` and
-`scram_continuation_refuses_at_the_engine_output_boundary`.
+The Boundless opening counts one connection slot and holds the bounded login
+allowance for the callback input, output and SCRAM engine. An outstanding
+blocking step keeps the allowance through engine disposal after cancellation.
+The fork admits its independent encoded frame before copying the callback
+token. Boundless exercises the counted opening in
+`one_slot_carries_the_opening_and_its_established_socket`, cancellation in
+`postgres_native_password_keeps_its_original_late_step_origin`, and the wire
+caps in `scram_input_and_output_envelopes_keep_their_own_limits`. The real
+peer case `a_real_server_checks_login_envelopes_with_stock_and_imported_verifiers`
+checks startup with stock and imported verifiers.
 Startup owns the copied cancel key until handoff to the caller's fixed
 session provision. A funded ErrorResponse leaves startup as a terminal
 frame, so refusal of its optional decoded report cannot replace the
