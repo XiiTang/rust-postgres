@@ -10,7 +10,7 @@ use tokio_postgres::error::{
 };
 use tokio_postgres::raw::{
     Authenticate, AuthenticationRequest, AuthenticationResponse, BoxError, RawConfig,
-    connect_raw_with,
+    WriteProgress, connect_raw_frames, connect_raw_with,
 };
 use tokio_postgres::{AsyncMessage, Connection};
 
@@ -144,7 +144,7 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
     });
     let mut recorder = Recorder::default();
     let (_client, connection, startup) =
-        connect_raw_with(client_side, &config(2, 1 << 16), &mut recorder)
+        connect_raw_frames(client_side, &config(2, 1 << 16), &mut recorder)
             .await
             .unwrap();
     // The caller keeps the parameters; the connection keeps none.
@@ -188,28 +188,7 @@ async fn negotiate_protocol_version_ends_the_startup() {
 }
 
 #[tokio::test]
-async fn a_funded_version_frame_can_end_startup_with_no_projection_room() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio_postgres::raw::{Budget, FrameCharge, connect_raw_budgeted};
-
-    struct Capacity(AtomicUsize);
-    #[derive(Debug)]
-    struct Charge;
-    impl FrameCharge for Charge {
-        fn allocated(&mut self) {}
-    }
-    impl Budget for Capacity {
-        fn reserve(&self, _: usize) -> std::io::Result<Box<dyn FrameCharge>> {
-            self.0
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(1)
-                })
-                .map_err(|_| std::io::Error::other("no room for another allocation"))?;
-            Ok(Box::new(Charge))
-        }
-    }
-
+async fn one_frame_startup_keeps_the_raw_version_facts() {
     for option in [None, Some("_pq_.unsupported")] {
         let (client, mut peer) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
@@ -221,17 +200,10 @@ async fn a_funded_version_frame_can_end_startup_with_no_projection_room() {
             }
             peer.write_all(&message(b'v', &body)).await.unwrap();
         });
-        // This setup buys the outgoing StartupMessage and the complete
-        // version frame. Optional projection has no allocation available.
-        let failed = connect_raw_budgeted(
-            client,
-            &config(2, 4096),
-            &mut Recorder::default(),
-            Arc::new(Capacity(AtomicUsize::new(2))),
-        )
-        .await
-        .err()
-        .unwrap();
+        let failed = connect_raw_frames(client, &config(2, 4096), &mut Recorder::default())
+            .await
+            .err()
+            .unwrap();
         server.await.unwrap();
         assert_eq!(failed.error.kind(), ErrorKind::ProtocolVersion);
         let version = failed.error.as_raw_protocol_version().unwrap();
@@ -255,7 +227,7 @@ async fn a_message_longer_than_the_maximum_is_refused_from_its_header() {
         peer.write_all(&header).await.unwrap();
         peer
     });
-    let error = connect_raw_with(client_side, &config(0, 1024), &mut Recorder::default())
+    let error = connect_raw_frames(client_side, &config(0, 1024), &mut Recorder::default())
         .await
         .err()
         .unwrap()
@@ -313,6 +285,53 @@ async fn startup_notices_and_parameters_past_the_maximum_end_the_startup() {
             maximum: 40
         })
     );
+}
+
+#[tokio::test]
+async fn one_frame_startup_bounds_notice_slots_and_keeps_the_first() {
+    let slot = std::mem::size_of::<tokio_postgres::error::DbError>();
+    let mut config = config(0, 4096);
+    config.max_retained = 64;
+    assert!(config.max_retained < slot);
+
+    for second in [false, true] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            read_startup(&mut peer).await;
+            let mut reply = message(b'R', &0i32.to_be_bytes());
+            reply.extend(notice("one"));
+            if second {
+                reply.extend(notice("two"));
+            }
+            reply.extend(ready());
+            peer.write_all(&reply).await.unwrap();
+        });
+        let started = connect_raw_frames(client, &config, &mut Recorder::default()).await;
+        server.await.unwrap();
+        if second {
+            let failed = started.err().unwrap();
+            assert_eq!(failed.notices.len(), 1);
+            assert_eq!(failed.notices[0].message(), "one");
+            let cause = std::error::Error::source(&failed.error)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .get_ref()
+                .unwrap();
+            assert_eq!(failed.error.kind(), ErrorKind::Parse);
+            assert_eq!(
+                cause.downcast_ref::<StartupTooLarge>(),
+                Some(&StartupTooLarge {
+                    retained: 2 * slot,
+                    maximum: slot
+                })
+            );
+        } else {
+            let (_, _, started) = started.unwrap();
+            assert_eq!(started.notices.len(), 1);
+            assert_eq!(started.notices[0].message(), "one");
+        }
+    }
 }
 
 /// Every occurrence counts, including repeated empty pairs. Hold ReadyForQuery
@@ -476,6 +495,51 @@ fn query(sql: &str) -> Bytes {
     let mut buf = BytesMut::new();
     postgres_protocol::message::frontend::query(sql, &mut buf).unwrap();
     buf.freeze()
+}
+
+#[tokio::test]
+async fn one_frame_exchange_reports_the_size_and_write_progress() {
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let row = message(b'D', b"\0\x01\0\0\0\x01x");
+    let row_len = row.len();
+    let server = tokio::spawn(async move {
+        read_startup(&mut peer).await;
+        peer.write_all(&[message(b'R', &0i32.to_be_bytes()), ready()].concat())
+            .await
+            .unwrap();
+        assert_eq!(read_message(&mut peer).await.0, b'Q');
+        assert_eq!(read_message(&mut peer).await.0, b'S');
+        peer.write_all(&[row, ready()].concat()).await.unwrap();
+        assert_eq!(read_message(&mut peer).await.0, b'X');
+    });
+    let (client, connection, _) =
+        connect_raw_frames(client, &config(0, 4096), &mut Recorder::default())
+            .await
+            .unwrap();
+    let connection = tokio::spawn(connection);
+    let progress = WriteProgress::default();
+    let (mut writer, mut responses) = client
+        .exchange_with_progress(query("SELECT 1"), progress.clone())
+        .unwrap();
+    writer
+        .send_final(Bytes::from_static(b"S\0\0\0\x04"), true)
+        .await
+        .unwrap();
+    drop(writer);
+    let (row, bytes) = responses.next_with_len().await.unwrap().unwrap();
+    assert!(matches!(row, Message::DataRow(_)));
+    assert!(row.retains_frame());
+    assert_eq!(bytes, row_len);
+    let (ready, bytes) = responses.next_with_len().await.unwrap().unwrap();
+    assert!(matches!(ready, Message::ReadyForQuery(_)));
+    assert!(!ready.retains_frame());
+    assert_eq!(bytes, 6);
+    assert!(progress.wrote());
+    assert!(progress.flushed());
+    assert!(responses.next().await.unwrap().is_none());
+    drop(client);
+    server.await.unwrap();
+    connection.await.unwrap().unwrap();
 }
 
 #[tokio::test]

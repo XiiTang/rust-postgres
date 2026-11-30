@@ -33,28 +33,16 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
-/// The owner of a checked handle to one newly allocated frame's bytes.
-pub trait FrameCharge: Send + Sync + std::fmt::Debug {
-    /// Hand process coverage to the Rust allocation after construction.
-    fn allocated(&mut self);
-}
-
-/// Admission supplied by the application owning this connection.
-pub trait Budget: Send + Sync {
-    /// Acquire backing before allocating and polling the frame body.
-    fn reserve(&self, bytes: usize) -> io::Result<Box<dyn FrameCharge>>;
-}
-
 /// Parameter to the response channel for a progress-observed raw exchange.
 /// Its single sender has one additional slot.
 pub const RESPONSE_BUFFER: usize = 32;
 
-/// A budgeted raw event. Clones share the received frame.
+/// A raw event. Clones share the received frame.
 #[derive(Clone)]
 pub struct RawEvent(pub(crate) Arc<Message>);
 
 impl RawEvent {
-    /// The decoded view, while this event keeps its original funded backing.
+    /// The decoded view, while this event keeps its original frame backing.
     pub fn message(&self) -> &Message {
         &self.0
     }
@@ -181,7 +169,6 @@ pub struct Startup {
     pub parameters: Vec<(String, String)>,
     /// Each NoticeResponse, in order.
     pub notices: Vec<DbError>,
-    _backing: Vec<Box<dyn FrameCharge>>,
 }
 
 /// A startup that failed, with what the server reported before it failed.
@@ -194,7 +181,6 @@ pub struct StartupFailure {
     pub parameters: Vec<(String, String)>,
     /// Each NoticeResponse kept before the failure, in order.
     pub notices: Vec<DbError>,
-    _backing: Vec<Box<dyn FrameCharge>>,
 }
 
 /// The startup's reader. Upstream's `StartupStream` yields `io::Result`,
@@ -245,28 +231,33 @@ pub async fn connect_raw_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_raw_inner(stream, config, authenticate, None).await
+    let wire = Wire::Standard(Framed::new(
+        MaybeTlsStream::Raw(stream),
+        PostgresCodec::new(config.max_message),
+    ));
+    connect_raw_inner(wire, config, authenticate).await
 }
 
-/// Start a raw connection whose frontend buffers are written directly and
-/// whose backend framing asks the caller for each new backing.
-pub async fn connect_raw_budgeted<S>(
+/// Starts on one-frame reads and direct writes, keeping raw startup errors.
+pub async fn connect_raw_frames<S>(
     stream: S,
     config: &RawConfig,
     authenticate: &mut dyn Authenticate,
-    budget: Arc<dyn Budget>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_raw_inner(stream, config, authenticate, Some(budget)).await
+    let wire = Wire::Raw(RawWire::new(
+        MaybeTlsStream::Raw(stream),
+        config.max_message,
+    ));
+    connect_raw_inner(wire, config, authenticate).await
 }
 
 async fn connect_raw_inner<S>(
-    stream: S,
+    wire: Wire<MaybeTlsStream<S, NoTlsStream>>,
     config: &RawConfig,
     authenticate: &mut dyn Authenticate,
-    budget: Option<Arc<dyn Budget>>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -277,19 +268,9 @@ where
         maximum: config.max_retained,
         parameters: Vec::new(),
         max_parameters: config.max_parameters,
-        budget: budget.clone(),
-        backing: Vec::new(),
+        raw: matches!(&wire, Wire::Raw(_)),
     };
-    match start(
-        stream,
-        config,
-        authenticate,
-        &mut retained,
-        &mut notices,
-        budget,
-    )
-    .await
-    {
+    match start(wire, config, authenticate, &mut retained, &mut notices).await {
         Ok((client, connection, process_id, secret_key)) => Ok((
             client,
             connection,
@@ -298,81 +279,63 @@ where
                 secret_key,
                 parameters: retained.parameters,
                 notices,
-                _backing: retained.backing,
             },
         )),
         Err(error) => Err(StartupFailure {
             error,
             parameters: retained.parameters,
             notices,
-            _backing: retained.backing,
         }),
     }
 }
 
-/// [`connect_raw_with`]'s startup, keeping what it reads in `retained` and
+/// Startup keeps what it reads in `retained` and
 /// `notices`, which outlive its failure.
 async fn start<S>(
-    stream: S,
+    wire: Wire<MaybeTlsStream<S, NoTlsStream>>,
     config: &RawConfig,
     authenticate: &mut dyn Authenticate,
     retained: &mut Retained,
     notices: &mut Vec<DbError>,
-    budget: Option<Arc<dyn Budget>>,
 ) -> Result<(Client, Connection<S, NoTlsStream>, i32, Vec<u8>), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut reader = Reader {
-        inner: match budget {
-            Some(budget) => Wire::Raw(RawWire::new(
-                MaybeTlsStream::Raw(stream),
-                config.max_message,
-                budget,
-            )),
-            None => Wire::Standard(Framed::new(
-                MaybeTlsStream::Raw(stream),
-                PostgresCodec::new(config.max_message),
-            )),
-        },
+        inner: wire,
         buf: BackendMessages::empty(),
     };
-    let startup_bytes = config
-        .parameters
-        .iter()
-        .fold(64usize, |bytes, (name, value)| {
+    let client_encoding = ("client_encoding", "UTF8");
+    let parameters = || {
+        std::iter::once(client_encoding).chain(
+            config
+                .parameters
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+    };
+    // Length word, version, each NUL-terminated pair, and final NUL.
+    let startup_bytes = parameters()
+        .try_fold(9usize, |bytes, (name, value)| {
             bytes
-                .saturating_add(name.len())
-                .saturating_add(value.len())
-                .saturating_add(2)
-        });
-    let startup_room = startup_bytes.saturating_add(
-        config
-            .parameters
-            .len()
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<(&str, &str)>()),
-    );
-    let mut startup_charge = retained.prepare(startup_room)?;
-    let mut parameters = Vec::with_capacity(config.parameters.len().saturating_add(1));
-    parameters.push(("client_encoding", "UTF8"));
-    parameters.extend(
-        config
-            .parameters
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
-    );
+                .checked_add(name.len())?
+                .checked_add(value.len())?
+                .checked_add(2)
+        })
+        .filter(|bytes| i32::try_from(*bytes).is_ok())
+        .ok_or_else(|| {
+            Error::encode(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "startup packet length exceeds the wire limit",
+            ))
+        })?;
     let mut buf = BytesMut::with_capacity(startup_bytes);
-    frontend::startup_message_with_version(config.minor_version, parameters, &mut buf)
+    frontend::startup_message_with_version(config.minor_version, parameters(), &mut buf)
         .map_err(Error::encode)?;
-    allocated(&mut startup_charge);
     reader.send(buf).await?;
-    drop(startup_charge);
 
     loop {
         let message = reader.next().await?;
-        let mechanisms;
-        let mut mechanism_charge = None;
         let request = match &message {
             Message::AuthenticationOk => AuthenticationRequest::Ok,
             Message::AuthenticationCleartextPassword => AuthenticationRequest::CleartextPassword,
@@ -381,16 +344,12 @@ where
             }
             Message::AuthenticationSasl(body) => {
                 let count = body.mechanisms().count().map_err(Error::parse)?;
-                mechanism_charge =
-                    retained.prepare(count.saturating_mul(std::mem::size_of::<&str>()))?;
                 let mut list = Vec::with_capacity(count);
                 let mut source = body.mechanisms();
                 while let Some(mechanism) = source.next().map_err(Error::parse)? {
                     list.push(mechanism);
                 }
-                allocated(&mut mechanism_charge);
-                mechanisms = list;
-                AuthenticationRequest::Sasl { mechanisms }
+                AuthenticationRequest::Sasl { mechanisms: list }
             }
             Message::AuthenticationSaslContinue(body) => {
                 AuthenticationRequest::SaslContinue { data: body.data() }
@@ -417,21 +376,17 @@ where
                     count += 1;
                     bytes = bytes.saturating_add(option.len());
                 }
-                if retained.budget.is_some() {
+                if retained.raw {
                     let Message::NegotiateProtocolVersion(body) = message else {
                         unreachable!("startup message matched above");
                     };
                     return Err(Error::raw_protocol_version(body, count, bytes));
                 }
-                let bytes =
-                    bytes.saturating_add(count.saturating_mul(std::mem::size_of::<String>()));
-                let charge = retained.prepare(bytes)?;
                 let mut options = Vec::with_capacity(count);
                 let mut source = body.options();
                 while let Some(option) = source.next().map_err(Error::parse)? {
                     options.push(option.to_owned());
                 }
-                retained.kept(charge);
                 return Err(Error::protocol_version(ProtocolVersionUnsupported {
                     newest_minor_version: body.newest_minor_version(),
                     options,
@@ -454,7 +409,6 @@ where
             .authenticate(request)
             .await
             .map_err(Error::authentication)?;
-        drop(mechanism_charge);
         let response_bytes = match &response {
             AuthenticationResponse::None => 0,
             AuthenticationResponse::Password(password) => password.len().saturating_add(6),
@@ -463,11 +417,6 @@ where
                 .saturating_add(data.len())
                 .saturating_add(10),
             AuthenticationResponse::Sasl(data) => data.len().saturating_add(5),
-        };
-        let mut response_charge = if response_bytes == 0 {
-            None
-        } else {
-            retained.prepare(response_bytes)?
         };
         let mut buf = BytesMut::with_capacity(response_bytes);
         match response {
@@ -483,7 +432,6 @@ where
                 frontend::sasl_response(&data, &mut buf).map_err(Error::encode)?
             }
         }
-        allocated(&mut response_charge);
         if !buf.is_empty() {
             reader.send(buf).await?;
         }
@@ -494,16 +442,11 @@ where
 
     let mut process_id = 0;
     let mut secret_key = Vec::new();
-    let mut key_memory = None;
     loop {
         match reader.next().await? {
             Message::BackendKeyData(body) => {
                 process_id = body.process_id();
-                let key = body.secret_key_bytes();
-                let mut next = retained.prepare(key.len())?;
-                secret_key = key.to_vec();
-                allocated(&mut next);
-                key_memory = next;
+                secret_key = body.secret_key_bytes().to_vec();
             }
             Message::ParameterStatus(body) => retained.parameter(&body)?,
             Message::NoticeResponse(body) => retained.notice(&body, notices)?,
@@ -513,7 +456,6 @@ where
         }
     }
 
-    retained.kept(key_memory);
     let (sender, receiver) = mpsc::unbounded();
     let first_word = secret_key
         .get(..4)
@@ -537,13 +479,12 @@ struct Retained {
     maximum: usize,
     parameters: Vec<(String, String)>,
     max_parameters: usize,
-    budget: Option<Arc<dyn Budget>>,
-    backing: Vec<Box<dyn FrameCharge>>,
+    raw: bool,
 }
 
 impl Retained {
     fn error(&self, body: postgres_protocol::message::backend::ErrorResponseBody) -> Error {
-        if self.budget.is_some() {
+        if self.raw {
             Error::raw_db(body)
         } else {
             Error::db(body)
@@ -579,10 +520,7 @@ impl Retained {
             )));
         }
         self.keep(name.len() + value.len())?;
-        let charge =
-            self.prepare(name.len() + value.len() + 4 * std::mem::size_of::<(String, String)>())?;
         self.parameters.push((name.to_owned(), value.to_owned()));
-        self.kept(charge);
         Ok(())
     }
 
@@ -593,28 +531,26 @@ impl Retained {
     ) -> Result<(), Error> {
         let bytes = report_bytes(body.fields())?;
         self.keep(bytes)?;
-        let charge = self.prepare(
-            bytes
-                .saturating_mul(4)
-                .saturating_add(4 * std::mem::size_of::<DbError>()),
-        )?;
-        notices.push(DbError::parse(&mut body.fields()).map_err(Error::parse)?);
-        self.kept(charge);
-        Ok(())
-    }
-
-    fn prepare(&self, bytes: usize) -> Result<Option<Box<dyn FrameCharge>>, Error> {
-        self.budget
-            .as_ref()
-            .map(|budget| budget.reserve(bytes + 128).map_err(Error::io))
-            .transpose()
-    }
-
-    fn kept(&mut self, charge: Option<Box<dyn FrameCharge>>) {
-        if let Some(mut charge) = charge {
-            charge.allocated();
-            self.backing.push(charge);
+        let parsed = DbError::parse(&mut body.fields()).map_err(Error::parse)?;
+        if self.raw {
+            let slot_bytes = std::mem::size_of::<DbError>();
+            let max_slots = (self.maximum / slot_bytes).max(1);
+            if notices.len() == max_slots {
+                return Err(Error::parse(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    StartupTooLarge {
+                        retained: (notices.len() + 1).saturating_mul(slot_bytes),
+                        maximum: max_slots * slot_bytes,
+                    },
+                )));
+            }
+            if notices.len() == notices.capacity() {
+                let next = notices.len().saturating_mul(2).clamp(1, max_slots);
+                notices.reserve_exact(next - notices.len());
+            }
         }
+        notices.push(parsed);
+        Ok(())
     }
 }
 
@@ -626,12 +562,6 @@ fn report_bytes(
         bytes = bytes.saturating_add(1 + field.value_bytes().len());
     }
     Ok(bytes)
-}
-
-fn allocated(charge: &mut Option<Box<dyn FrameCharge>>) {
-    if let Some(charge) = charge {
-        charge.allocated();
-    }
 }
 
 pub(crate) fn writer(initial: Bytes, progress: Option<WriteProgress>) -> (RawWriter, RawReceiver) {
@@ -716,13 +646,22 @@ impl RawResponses {
     /// ends first answers [`Error::closed`]-kind; its own error is the
     /// connection's.
     pub async fn next(&mut self) -> Result<Option<Message>, Error> {
+        self.next_with_len()
+            .await
+            .map(|next| next.map(|(message, _)| message))
+    }
+
+    /// Read a message with its complete wire length, type byte included.
+    /// On a connection opened by [`connect_raw_frames`], each message
+    /// that retains its frame retains exactly one frame of this size.
+    pub async fn next_with_len(&mut self) -> Result<Option<(Message, usize)>, Error> {
         if self.done {
             return Ok(None);
         }
         loop {
-            if let Some(message) = self.cur.next().map_err(Error::parse)? {
+            if let Some((message, length)) = self.cur.next_with_len().map_err(Error::parse)? {
                 self.done = matches!(message, Message::ReadyForQuery(_));
-                return Ok(Some(message));
+                return Ok(Some((message, length)));
             }
             match self.receiver.next().await {
                 Some(messages) => self.cur = messages,

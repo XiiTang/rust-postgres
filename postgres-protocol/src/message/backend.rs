@@ -110,6 +110,46 @@ pub enum Message {
 }
 
 impl Message {
+    /// Whether this message borrows bytes from its input frame.
+    pub fn retains_frame(&self) -> bool {
+        match self {
+            Self::AuthenticationCleartextPassword
+            | Self::AuthenticationGss
+            | Self::AuthenticationKerberosV5
+            | Self::AuthenticationMd5Password(_)
+            | Self::AuthenticationOk
+            | Self::AuthenticationScmCredential
+            | Self::AuthenticationSspi
+            | Self::BindComplete
+            | Self::CloseComplete
+            | Self::CopyDone
+            | Self::EmptyQueryResponse
+            | Self::NoData
+            | Self::ParseComplete
+            | Self::PortalSuspended
+            | Self::ReadyForQuery(_) => false,
+            Self::AuthenticationGssContinue(body) => !body.0.is_empty(),
+            Self::AuthenticationSasl(body) => !body.0.is_empty(),
+            Self::AuthenticationSaslContinue(body) => !body.0.is_empty(),
+            Self::AuthenticationSaslFinal(body) => !body.0.is_empty(),
+            Self::BackendKeyData(body) => !body.secret_key.is_empty(),
+            Self::CommandComplete(body) => !body.tag.is_empty(),
+            Self::CopyData(body) => !body.storage.is_empty(),
+            Self::CopyInResponse(body) => !body.storage.is_empty(),
+            Self::CopyOutResponse(body) => !body.storage.is_empty(),
+            Self::DataRow(body) => !body.storage.is_empty(),
+            Self::ErrorResponse(body) => !body.storage.is_empty(),
+            Self::NegotiateProtocolVersion(body) => !body.storage.is_empty(),
+            Self::NoticeResponse(body) => !body.storage.is_empty(),
+            Self::NotificationResponse(body) => {
+                !body.channel.is_empty() || !body.message.is_empty()
+            }
+            Self::ParameterDescription(body) => !body.storage.is_empty(),
+            Self::ParameterStatus(body) => !body.name.is_empty() || !body.value.is_empty(),
+            Self::RowDescription(body) => !body.storage.is_empty(),
+        }
+    }
+
     #[inline]
     pub fn parse(buf: &mut BytesMut) -> io::Result<Option<Message>> {
         if buf.len() < 5 {

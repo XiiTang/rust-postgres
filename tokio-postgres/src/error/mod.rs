@@ -428,7 +428,7 @@ impl fmt::Display for ProtocolVersionUnsupported {
 
 impl error::Error for ProtocolVersionUnsupported {}
 
-/// Parsed version facts and their already funded raw frame.
+/// Parsed version facts and their original raw frame.
 pub struct RawProtocolVersion {
     body: NegotiateProtocolVersionBody,
     /// Number of validated unrecognized protocol options.
@@ -482,7 +482,7 @@ pub enum ErrorKind {
     /// Authentication failed; the cause is the authenticator's error.
     Authentication,
     /// The server sent NegotiateProtocolVersion; the cause is a
-    /// [`ProtocolVersionUnsupported`] or a budgeted [`RawProtocolVersion`].
+    /// [`ProtocolVersionUnsupported`] or a [`RawProtocolVersion`].
     ProtocolVersion,
     /// Any other failure.
     Other,
@@ -593,14 +593,14 @@ impl Error {
         self.source().and_then(|e| e.downcast_ref::<DbError>())
     }
 
-    /// The original funded server error from budgeted raw I/O.
+    /// The original server error from one-frame raw I/O.
     pub fn as_raw_db_error(&self) -> Option<&ErrorResponseBody> {
         self.source()
             .and_then(|e| e.downcast_ref::<RawDbError>())
             .map(|e| &e.0)
     }
 
-    /// The original funded version negotiation from budgeted raw I/O.
+    /// The original version negotiation from one-frame raw I/O.
     pub fn as_raw_protocol_version(&self) -> Option<&RawProtocolVersion> {
         self.source().and_then(|e| e.downcast_ref())
     }

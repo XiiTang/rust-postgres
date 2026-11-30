@@ -1,12 +1,11 @@
-//! Raw exchanges admit a frame before allocating its backing. The application
-//! still owns policy. Normal tokio-postgres clients keep Framed.
+//! The raw connection checks each frame header before allocating its body.
+//! Standard tokio-postgres clients keep Framed.
 use crate::codec::{BackendMessage, FrontendMessage, PostgresCodec, raw_frame, raw_header};
-use crate::raw::{Budget, FrameCharge, WriteProgress};
+use crate::raw::WriteProgress;
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::codec::Framed;
@@ -88,17 +87,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Sink<FrontendMessage> for Wire<S> {
     }
 }
 
-struct Backing {
-    bytes: Box<[u8]>,
-    _charge: Box<dyn FrameCharge>,
-}
-
-impl AsRef<[u8]> for Backing {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 struct Write {
     data: Bytes,
     offset: usize,
@@ -106,19 +94,17 @@ struct Write {
 }
 
 pub(crate) struct RawWire<S> {
-    budget: Arc<dyn Budget>,
     maximum: usize,
     stream: S,
     header: [u8; 5],
     read: usize,
-    frame: Option<Backing>,
+    frame: Option<Box<[u8]>>,
     write: Option<Write>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
-    pub(crate) fn new(stream: S, maximum: usize, budget: Arc<dyn Budget>) -> Self {
+    pub(crate) fn new(stream: S, maximum: usize) -> Self {
         Self {
-            budget,
             maximum,
             stream,
             header: [0; 5],
@@ -148,23 +134,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
         let header = raw_header(&self.header, self.maximum)?;
         let length = header.len() as usize + 1;
         if self.frame.is_none() {
-            // Bytes::from_owner adds a small allocation for the shared owner.
-            // Its checked allowance stays with the frame until the last view.
-            let mut charge = self.budget.reserve(length + 128)?;
             let mut bytes = vec![0; length].into_boxed_slice();
             bytes[..self.header.len()].copy_from_slice(&self.header);
-            charge.allocated();
-            self.frame = Some(Backing {
-                bytes,
-                _charge: charge,
-            });
+            self.frame = Some(bytes);
         }
         let frame = self
             .frame
             .as_mut()
-            .expect("the frame has an admitted backing");
+            .expect("header validated before allocation");
         while self.read < length {
-            let mut dst = ReadBuf::new(&mut frame.bytes[self.read..]);
+            let mut dst = ReadBuf::new(&mut frame[self.read..]);
             ready!(Pin::new(&mut self.stream).poll_read(cx, &mut dst))?;
             let bytes = dst.filled().len();
             if bytes == 0 {
@@ -176,7 +155,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWire<S> {
             self.read += bytes;
         }
         self.read = 0;
-        let bytes = Bytes::from_owner(self.frame.take().expect("retained admitted frame"));
+        let bytes = Bytes::from(self.frame.take().expect("frame was fully read"));
         Poll::Ready(Some(raw_frame(&header, bytes)))
     }
 

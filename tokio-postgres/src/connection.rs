@@ -106,7 +106,7 @@ where
         }
 
         loop {
-            // A complete funded frame must have a receiver before reading it.
+            // A complete frame must have a receiver before reading it.
             // Stopping the stream can then discard only a partial frame.
             if matches!(self.stream, Wire::Raw(_))
                 && let Some(response) = self.responses.front_mut()

@@ -750,8 +750,8 @@ impl Client {
         initial: bytes::Bytes,
         progress: Option<crate::raw::WriteProgress>,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
-        // Framed delivers groups of already buffered messages. The budgeted
-        // driver delivers individual funded frames, so allow a bounded number
+        // Framed delivers groups of already buffered messages. The one-frame
+        // reader delivers individual frames, so allow a bounded number
         // in custody before waiting on the consumer. This makes a peer end
         // observable when delivery of an earlier item is blocked.
         let buffered = if progress.is_some() {

@@ -238,7 +238,7 @@ impl Notification {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AsyncMessage {
-    /// An event from a budgeted raw connection, still owning the read frame.
+    /// An event from a one-frame raw connection, still owning the read frame.
     Raw(crate::raw::RawEvent),
     /// A notice.
     ///

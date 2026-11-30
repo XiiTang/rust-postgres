@@ -37,13 +37,8 @@ impl BackendMessages {
     pub fn peek(&self) -> io::Result<Option<backend::Message>> {
         self.clone().next()
     }
-}
 
-impl FallibleIterator for BackendMessages {
-    type Item = backend::Message;
-    type Error = io::Error;
-
-    fn next(&mut self) -> io::Result<Option<backend::Message>> {
+    pub(crate) fn next_with_len(&mut self) -> io::Result<Option<(backend::Message, usize)>> {
         let Some(header) = backend::Header::parse(&self.0)? else {
             return Ok(None);
         };
@@ -54,7 +49,18 @@ impl FallibleIterator for BackendMessages {
                 "incomplete frame group",
             ));
         }
-        backend::Message::parse_frame(self.0.split_to(length)).map(Some)
+        backend::Message::parse_frame(self.0.split_to(length))
+            .map(|message| Some((message, length)))
+    }
+}
+
+impl FallibleIterator for BackendMessages {
+    type Item = backend::Message;
+    type Error = io::Error;
+
+    fn next(&mut self) -> io::Result<Option<backend::Message>> {
+        self.next_with_len()
+            .map(|next| next.map(|(message, _)| message))
     }
 }
 
