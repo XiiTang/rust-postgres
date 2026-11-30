@@ -180,146 +180,51 @@ CancelRequest controls in that module. network::failure's required-input adapter
 test checks nonempty versus zero-capacity reads once. Earlier native-change
 evidence at d5e0bbc0802725893a1f47b14eaa171f1b739532 passed on macOS arm64; the
 Boundless-only replacement is verified by the rebased integration run.
-### Fund raw PostgreSQL framing before allocation
 
-Boundless's PostgreSQL factory uses `raw::connect_raw_budgeted`. The raw
-reader reads the fixed header, checks the existing message limit, then asks
-its caller for the actual frame backing before reading the body. Views of a
-frame share the same allocation owner. Raw frontend bytes move to the writer
-without the copy into `Framed`'s encoder buffer. Actual transport progress
-keeps the original exchange identity through retirement. Startup metadata
-reserves its own backing before retention.
+## One-frame PostgreSQL I/O and native startup bounds
 
-Upstream reads and writes through `Framed`, grows its read backing on demand
-and puts outbound values into an encoder buffer. The ordinary upstream entry
-keeps those behaviors. The additional raw entry disposes of the existing
-writer if the application closes the connection. It does not send a replacement
-write or start retry or cleanup policy. Boundless covers the allocation,
-original COPY write, refusal and first end in its scripted peer tests.
+Boundless uses `raw::connect_raw_frames` for its authenticated supplied
+stream. The fork checks the selected size against the five-byte header before
+allocating one frame. The live response gate leaves the peer unread until
+there is queue room. A progress-observed exchange requests 32 slots and the
+single sender adds one. Idle errors and startup version negotiation leave the
+library in their raw forms, so optional host projection cannot replace a
+known protocol failure. `RawResponses::next_with_len` reports the complete
+frame size and `Message::retains_frame` identifies views that keep it alive.
+Boundless can fund actual backing it subsequently retains.
 
-#### Checked framing and shared frame views
+This replaces `connect_raw_budgeted` and its `Budget` and `FrameCharge`
+callbacks. The earlier checks could refuse legal frames or startup metadata
+against their caller's account after admission. The fork now owns the raw
+frame, startup buffers, and response queue inside their size and count
+limits. The raw startup notice collector also checks parsed slots before
+each push. Its limit derives from the selected retained-byte bound, with
+one lazy slot for a first notice whose fields fit at a small setting. The
+field-weight and ParameterStatus occurrence checks keep their own facts.
+The new slot refusal returns `StartupTooLarge` with the actual slot-byte
+limit and attempted size. The startup parameter encoding checks its signed
+length before allocation. The supplied authentication callback still supplies
+its own response backing. The standard `connect_raw_with` entry keeps
+the standard wire and owned startup error forms.
 
-Upstream's Framed read reserve grows the aggregate input buffer before
-the PostgreSQL codec can check its contents. The budgeted raw reader uses
-the same header validation and reads just the admitted frame. A leased
-Bytes owner extends the charge through the last native or retained view.
-Standard connect and decoding keep Framed. The Boundless regression cases
-are `full_native_queue_leaves_the_next_terminal_frame_unread` and
-`funded_fatal_frame_keeps_peer_end_when_full_projection_cannot_fit`.
-`native_last_owner_keeps_block` checks that a DataRow view retains the
-frame debit after the client, connection and response receiver are gone.
-[Upstream codec](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs#L50-L93).
+Upstream uses [Framed for grouped reads and buffered
+writes](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs)
+and [collects startup parameters and delayed
+notices](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L310-L367).
+Its connection returns idle database errors and owns ordering through its
+ordinary response queue. The raw fork path preserves the existing separate
+write offset, final-flush proof, partial-frame EOF and stopped-writer
+behavior. Closing still disposes of that write and the original reader.
+The fork starts no replacement send, retry or cleanup. The raw frame parser
+continues to preserve the protocol 3.0 and 3.2 cancel key lengths.
 
-#### Direct frontend writes
+Qualification on Linux with Rust 1.97.0 and nextest 0.9.151, source commit
+`a93fad56513472040882f8fe44fc3ea17a635592`, pool run
+`rt-94f2215ef8364acfae2feedbf622da14`:
 
-Upstream's encoder copies native frontend bytes into Framed's own output
-buffer. The checked path writes the funded Bytes in order. A partial write
-advances only its own offset. The original final flush proves COPY sent.
-Disposal stops that write without substituting another request or flush.
-`dispatched_copy_is_not_retried_after_retained_data_refusal` covers the
-flushed branch. `readable_idle_fatal_prevents_queued_sql_from_reaching_peer`
-covers a queued request that an already readable server error stops.
-[Upstream encoder](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs#L38-L46).
-
-#### Native terminal and queue custody
-
-Upstream returns an idle DbError before polling writes, and delivers groups
-of buffered responses to a channel with one parameter slot and one slot
-for the sender. The checked path returns the funded idle ErrorResponse at
-that same terminal return, and sizes its single-frame FIFO at 32 parameter
-slots plus one for its sender. The consumer can own one further frame.
-The response sender must have room before the next read begins. That
-removes the complete pending-frame owner on this path, so dropping the
-connection can discard only a partial frame. An async event can wait
-behind the same backpressure. Tests are
-`readable_idle_fatal_prevents_queued_sql_from_reaching_peer`,
-`full_native_queue_leaves_the_next_terminal_frame_unread`,
-`description_refused_after_eof_selects_one_typed_cause` and the existing
-`native_eof_classifies_a_full_reply_before_publishing`.
-Boundless's `postgresql::exchange::Session::handle` is the single production
-caller of the progress-observed entry.
-When Boundless retires a session for memory, its driver keeps the COPY
-terminator's flush proof with a selected active FATAL. A classified idle
-FATAL still belongs to the physical session when a preceding Reply's
-projection refuses. The finite remainder supplies terminal control. The
-driver may discard ordinary results until their owning answer or Reply
-accepts them. A released Reply can drain already funded frames without
-allocating presentation items. These policies use the existing raw frames
-and flush observer and require no additional fork mechanism.
-Driver regressions are `active_fatal_keeps_the_copy_terminator_flush_proof`
-and `an_owed_row_can_refuse_after_the_classified_idle_peer_end`.
-`committed_completion_precedes_the_capacity_tail` and
-`a_released_reply_drains_funded_rows_without_buying_a_projection` cover
-the driver's acceptance and drain owners.
-[Upstream connection](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connection.rs#L128-L156) ·
-[Upstream channel](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/client.rs#L89-L101).
-
-#### Startup admission
-
-Upstream encodes startup and authentication into its startup buffer and
-collects notices and parameters when they are read. Budgeted startup
-admits its outbound encoding and copied metadata before allocation.
-The Boundless opening counts one connection slot and holds the bounded login
-allowance for the callback input, output and SCRAM engine. An outstanding
-blocking step keeps the allowance through engine disposal after cancellation.
-The fork admits its independent encoded frame before copying the callback
-token. Boundless exercises the counted opening in
-`one_slot_carries_the_opening_and_its_established_socket`, cancellation in
-`postgres_native_password_keeps_its_original_late_step_origin`, and the wire
-caps in `scram_input_and_output_envelopes_keep_their_own_limits`. The real
-peer case `a_real_server_checks_login_envelopes_with_stock_and_imported_verifiers`
-checks startup with stock and imported verifiers.
-Startup owns the copied cancel key until handoff to the caller's fixed
-session provision. A funded ErrorResponse leaves startup as a terminal
-frame, so refusal of its optional decoded report cannot replace the
-server's known rejection. Standard startup still produces DbError.
-`startup_keeps_authentication_rejection_when_report_projection_refuses`
-and the real PostgreSQL authentication/SCRAM cases qualify this boundary.
-[Upstream startup](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L119-L168) ·
-[Upstream retention](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs#L310-L342).
-
-#### Qualification
-
-Boundless `5b96479f2` with fork runtime revision `dee2fab` passed the named
-regressions in the Windows module run `rt-663f8616294a4e3eb0d983fa6edd21f4`.
-The Linux real-peer run `rt-cb5f8eb633b343c998b17cec3f1cd57d` passed 141 cases
-each for PostgreSQL 18.6 and 16.15, including the idle terminal, bounded queue,
-last frame view, dispatched COPY, and startup admission cases above.
-The Linux fork Clippy run `rt-56f7c61c11c44089bed65a9fc831b9d9` passed.
-The COPY regression covers the final flush and absence of a replay. A partial
-TLS write followed by refusal was outside these fixtures.
-
-
-### Keep the funded NegotiateProtocolVersion frame
-
-The budgeted raw path validated the startup options, then reserved a second
-allocation for a vector of owned strings. Even an empty lower-version response
-could lose its version failure to a local admission refusal. Pass the existing
-`NegotiateProtocolVersionBody` to the error, with its minor version and the
-validated option count and text size. It retains the shared frame until the
-caller has classified the failure and attempted its optional projection.
-`connect_raw_with` still returns its owned `ProtocolVersionUnsupported`.
-
-Upstream's ordinary startup takes an unexpected backend message as
-`unexpected_message` at the authentication choice. It has neither a
-caller-funded frame nor this raw negotiation error. [Upstream authentication](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs).
-The fork's role remains framing and borrowed validation. Boundless chooses
-the version or protocol refusal and funds the user-facing option evidence.
-
-Regression: `a_funded_version_frame_can_end_startup_with_no_projection_room`
-covers empty and nonempty lists at the fork's raw boundary. Boundless
-`version_refusal_survives_optional_projection_pressure` observes the typed
-selection with omitted evidence and the separate unadmitted-frame failure.
-
-
-### Move the callback's authentication response to the raw writer
-
-The raw callbacks pass response backing as `Bytes`. Boundless can therefore
-move its capped zeroizing password or SCRAM token to the encoder and keep the
-same owner while that backing is needed. The raw writer sizes and admits its
-independent encoded frame as before. Upstream `connect_raw::authenticate`
-constructs and encodes answers itself and has no callback token to hand off.
-[Upstream authentication](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/connect_raw.rs).
-The raw startup regression still checks its MD5 callback response on the wire.
-Boundless's cleartext and SCRAM peer cases check admitted complete frames and
-refusals before any partial response.
+| Scope | Result |
+| --- | --- |
+| tokio-postgres raw integration | 11 passed, including header-first refusal, raw version, notice slot compatibility and refusal facts, and delivered frame size and original write/flush progress |
+| postgres-protocol library | 34 passed, including backend length and protocol 3.2 key and negotiation |
+| tokio-postgres and postgres-protocol strict Clippy | Passed on a standalone fork checkout |
+| Workspace formatting | Passed |
