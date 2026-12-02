@@ -34,6 +34,18 @@ pub const ROW_DESCRIPTION_TAG: u8 = b'T';
 pub const READY_FOR_QUERY_TAG: u8 = b'Z';
 pub const NEGOTIATE_PROTOCOL_VERSION_TAG: u8 = b'v';
 
+/// A ReadyForQuery body without one valid transaction status byte.
+#[derive(Debug)]
+pub struct InvalidReadyForQuery;
+
+impl std::fmt::Display for InvalidReadyForQuery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("invalid ReadyForQuery status")
+    }
+}
+
+impl std::error::Error for InvalidReadyForQuery {}
+
 #[derive(Debug, Copy, Clone)]
 pub struct Header {
     tag: u8,
@@ -338,6 +350,9 @@ impl Message {
                 Message::RowDescription(RowDescriptionBody { storage, len })
             }
             READY_FOR_QUERY_TAG => {
+                if !matches!(buf.slice(), [b'I' | b'T' | b'E']) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, InvalidReadyForQuery));
+                }
                 let status = buf.read_u8()?;
                 Message::ReadyForQuery(ReadyForQueryBody { status })
             }
@@ -1105,3 +1120,20 @@ mod tests {
         );
     }
 }
+    #[test]
+    fn ready_for_query_accepts_only_transaction_status_bytes() {
+        for status in [b'I', b'T', b'E', b'X'] {
+            let frame = Bytes::from(vec![READY_FOR_QUERY_TAG, 0, 0, 0, 5, status]);
+            match Message::parse_frame(frame) {
+                Ok(Message::ReadyForQuery(body)) => {
+                    assert_ne!(status, b'X');
+                    assert_eq!(body.status(), status);
+                }
+                Err(error) => {
+                    assert_eq!(status, b'X');
+                    assert!(error.get_ref().unwrap().is::<InvalidReadyForQuery>());
+                }
+                _ => panic!("expected a ReadyForQuery"),
+            }
+        }
+    }

@@ -21,6 +21,11 @@ Changes:
   Regression: `backend_key_data_*`, `negotiate_protocol_version_*`,
   `startup_message_names_the_requested_minor_version`,
   `cancel_request_carries_the_whole_key`.
+- **Checked ReadyForQuery status** (postgres-protocol). Upstream reads one
+  byte of any value. Validate I, T or E in the backend message decoder used
+  by startup and active frames. The typed InvalidReadyForQuery identifies
+  the bad field without carrying raw bytes. Regression:
+  `ready_for_query_accepts_only_transaction_status_bytes`.
 - **Bounded backend messages.** `PostgresCodec` takes a maximum length and
   refuses a longer message from its header, before buffering its body, as a
   parse error whose cause is `MessageTooLarge`. A header the codec cannot read is
