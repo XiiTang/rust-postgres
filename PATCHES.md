@@ -254,3 +254,5 @@ without this caller-specific refusal.
 
 The raw scripted tests cover a Ready type byte before a newly runnable Sync,
 and incompatible startup and idle settings before queued SQL.
+
+Qualification on Windows with Rust 1.97.0. Nextest compiled the fork from `c114947` and passed 52 PostgreSQL protocol and raw-transport tests (pool `rt-aa68ab0517eb4accae518a8ec8fe6950`). Standalone strict Clippy passed for the raw standalone build with default features disabled. The ReadyForQuery status-byte regression ran in the same suite.
