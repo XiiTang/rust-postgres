@@ -8,7 +8,7 @@ use crate::{AsyncMessage, Error, Notification};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use futures_channel::mpsc;
-use futures_util::{Sink, Stream, StreamExt, stream::FusedStream};
+use futures_util::{Sink, StreamExt, stream::FusedStream};
 use log::{info, trace};
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
@@ -34,6 +34,7 @@ pub struct Response {
     /// A raw exchange, which the notices and parameter statuses arriving
     /// while it is in flight follow.
     raw: bool,
+    ready_progress: Option<crate::raw::WriteProgress>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -94,8 +95,14 @@ where
             return Poll::Ready(Some(Ok(message)));
         }
 
-        Pin::new(&mut self.stream)
-            .poll_next(cx)
+        let ready_allowed = self.responses.front().is_some_and(|response| {
+            response
+                .ready_progress
+                .as_ref()
+                .is_none_or(crate::raw::WriteProgress::boundary_written)
+        });
+        self.stream
+            .read_response(cx, ready_allowed)
             .map(|o| o.map(|r| r.map_err(read_error)))
     }
 
@@ -243,6 +250,10 @@ where
                 self.responses.push_back(Response {
                     sender: request.sender,
                     raw: matches!(request.messages, RequestMessages::Raw(_)),
+                    ready_progress: match &request.messages {
+                        RequestMessages::Raw(receiver) => receiver.ready_progress.clone(),
+                        _ => None,
+                    },
                 });
                 Poll::Ready(Some(request.messages))
             }
@@ -381,6 +392,9 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<AsyncMessage, Error>>> {
         let message = self.poll_read(cx)?;
+        if self.stream.waits_for_premature_ready() {
+            return Poll::Pending;
+        }
         let want_flush = self.poll_write(cx)?;
         if want_flush {
             self.poll_flush(cx)?;

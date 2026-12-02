@@ -1,5 +1,7 @@
 use crate::Error;
-use crate::error::MessageTooLarge;
+use crate::error::{
+    IncompatibleClientEncoding, InvalidParameterStatus, MessageTooLarge, PrematureReadyForQuery,
+};
 use bytes::{Buf, Bytes, BytesMut};
 use fallible_iterator::FallibleIterator;
 use postgres_protocol::message::backend;
@@ -10,7 +12,7 @@ use tokio_util::codec::{Decoder, Encoder};
 
 pub enum FrontendMessage {
     Raw(Bytes),
-    Tracked(Bytes, crate::raw::WriteProgress, bool),
+    Tracked(Bytes, crate::raw::WriteProgress, bool, bool),
     CopyData(CopyData<Box<dyn Buf + Send>>),
 }
 
@@ -79,9 +81,14 @@ impl std::error::Error for InvalidMessage {}
 /// The error of reading from a framed stream: what the codec refused is a
 /// parse error, and anything else the stream's own.
 pub fn read_error(e: io::Error) -> Error {
-    if e.get_ref()
-        .is_some_and(|inner| inner.is::<MessageTooLarge>() || inner.is::<InvalidMessage>())
-    {
+    if e.get_ref().is_some_and(|inner| {
+        inner.is::<MessageTooLarge>()
+            || inner.is::<InvalidMessage>()
+            || inner.is::<PrematureReadyForQuery>()
+            || inner.is::<IncompatibleClientEncoding>()
+            || inner.is::<InvalidParameterStatus>()
+            || inner.is::<backend::InvalidReadyForQuery>()
+    }) {
         Error::parse(e)
     } else {
         Error::io(e)
@@ -105,7 +112,7 @@ impl Encoder<FrontendMessage> for PostgresCodec {
 
     fn encode(&mut self, item: FrontendMessage, dst: &mut BytesMut) -> io::Result<()> {
         match item {
-            FrontendMessage::Raw(buf) | FrontendMessage::Tracked(buf, _, _) => {
+            FrontendMessage::Raw(buf) | FrontendMessage::Tracked(buf, _, _, _) => {
                 dst.extend_from_slice(&buf)
             }
             FrontendMessage::CopyData(data) => data.write(dst),

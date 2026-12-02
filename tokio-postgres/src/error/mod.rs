@@ -362,6 +362,58 @@ impl fmt::Display for MessageTooLarge {
 
 impl error::Error for MessageTooLarge {}
 
+/// A raw ReadyForQuery taken before its request's wire boundary was written.
+#[derive(Debug)]
+pub struct PrematureReadyForQuery;
+
+impl fmt::Display for PrematureReadyForQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ReadyForQuery arrived before the request boundary was written")
+    }
+}
+
+impl error::Error for PrematureReadyForQuery {}
+
+/// A ParameterStatus that could not be decoded at the raw intake.
+#[derive(Debug)]
+pub struct InvalidParameterStatus;
+
+impl fmt::Display for InvalidParameterStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid ParameterStatus")
+    }
+}
+
+impl error::Error for InvalidParameterStatus {}
+
+/// A checked session setting incompatible with a UTF8-only raw connection.
+pub struct IncompatibleClientEncoding(
+    pub(crate) postgres_protocol::message::backend::ParameterStatusBody,
+);
+
+impl IncompatibleClientEncoding {
+    /// The peer's checked input. Error formatting keeps this value private.
+    pub fn value(&self) -> &str {
+        self.0
+            .value()
+            .expect("raw intake checked the parameter value")
+    }
+}
+
+impl fmt::Display for IncompatibleClientEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("current PostgreSQL session requires client_encoding=UTF8")
+    }
+}
+
+impl fmt::Debug for IncompatibleClientEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl error::Error for IncompatibleClientEncoding {}
+
 /// What a startup kept of the server's notices and parameter statuses
 /// outgrew `RawConfig::max_retained`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

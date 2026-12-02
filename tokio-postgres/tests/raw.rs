@@ -1,6 +1,7 @@
 //! The raw connection over a scripted backend: no server is needed.
 use bytes::{BufMut, Bytes, BytesMut};
 use postgres_protocol::message::backend::Message;
+use std::error::Error as _;
 use std::future::Future;
 use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -612,4 +613,140 @@ async fn an_exchange_reads_its_notices_and_errors_in_order_and_holds_the_writer(
     assert_eq!(tag, end[0]);
     drop(peer);
     assert_eq!(driver.await.unwrap(), ["application_name=idle"]);
+}
+
+#[tokio::test]
+async fn ready_type_byte_latches_the_original_write_proof() {
+    use futures_util::FutureExt as _;
+    use tokio_postgres::error::PrematureReadyForQuery;
+    use tokio_postgres::raw::ReadyBoundary;
+
+    let (stream, mut peer) = tokio::io::duplex(4096);
+    let options = config(0, 4096);
+    let mut recorder = Recorder::default();
+    let (connected, ()) =
+        tokio::join!(connect_raw_frames(stream, &options, &mut recorder), async {
+            read_startup(&mut peer).await;
+            peer.write_all(&[message(b'R', &0i32.to_be_bytes()), ready()].concat())
+                .await
+                .unwrap();
+        });
+    let (client, mut connection, _) = connected.unwrap();
+    let progress = WriteProgress::default();
+    let (mut writer, _responses) = client
+        .exchange_checked(
+            Bytes::from_static(b"H\0\0\0\x04"),
+            progress,
+            ReadyBoundary::Deferred,
+        )
+        .unwrap();
+    assert!(
+        futures_util::future::poll_fn(|cx| connection.poll_message(cx))
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(read_message(&mut peer).await.0, b'H');
+
+    let marker = ready();
+    peer.write_all(&marker[..1]).await.unwrap();
+    assert!(
+        futures_util::future::poll_fn(|cx| connection.poll_message(cx))
+            .now_or_never()
+            .is_none()
+    );
+    writer
+        .send_boundary(Bytes::from_static(b"S\0\0\0\x04"), false)
+        .await
+        .unwrap();
+    assert!(
+        futures_util::future::poll_fn(|cx| connection.poll_message(cx))
+            .now_or_never()
+            .is_none()
+    );
+    assert!(peer.read_u8().now_or_never().is_none());
+    peer.write_all(&marker[1..]).await.unwrap();
+    let error = futures_util::future::poll_fn(|cx| connection.poll_message(cx))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .get_ref()
+            .unwrap()
+            .is::<PrematureReadyForQuery>()
+    );
+    assert!(peer.read_u8().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn incompatible_encoding_at_intake_precedes_any_queued_sql() {
+    use futures_util::FutureExt as _;
+    use tokio_postgres::error::IncompatibleClientEncoding;
+    use tokio_postgres::raw::{ReadyBoundary, connect_raw_frames_utf8};
+
+    for during_startup in [true, false] {
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let options = config(0, 4096);
+        let mut recorder = Recorder::default();
+        let (connected, ()) = tokio::join!(
+            connect_raw_frames_utf8(stream, &options, &mut recorder),
+            async {
+                read_startup(&mut peer).await;
+                let setting = if during_startup { "LATIN1" } else { "UTF8" };
+                peer.write_all(
+                    &[
+                        message(b'R', &0i32.to_be_bytes()),
+                        parameter("client_encoding", setting),
+                        ready(),
+                    ]
+                    .concat(),
+                )
+                .await
+                .unwrap();
+            }
+        );
+        let error = match connected {
+            Ok((client, mut connection, _)) => {
+                assert!(!during_startup);
+                peer.write_all(&parameter("client_encoding", "LATIN1"))
+                    .await
+                    .unwrap();
+                let _exchange = client
+                    .exchange_checked(
+                        query("SELECT 1"),
+                        WriteProgress::default(),
+                        ReadyBoundary::Initial,
+                    )
+                    .unwrap();
+                let error = futures_util::future::poll_fn(|cx| connection.poll_message(cx))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(peer.read_u8().now_or_never().is_none());
+                error
+            }
+            Err(failed) => {
+                assert!(during_startup);
+                failed.error
+            }
+        };
+        let cause = error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .get_ref()
+            .unwrap();
+        assert_eq!(
+            cause
+                .downcast_ref::<IncompatibleClientEncoding>()
+                .unwrap()
+                .value(),
+            "LATIN1"
+        );
+    }
 }

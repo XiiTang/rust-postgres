@@ -733,7 +733,7 @@ impl Client {
         &self,
         initial: bytes::Bytes,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
-        self.exchange_inner(initial, None)
+        self.exchange_inner(initial, None, None)
     }
 
     /// Start a raw exchange with a transport write observer.
@@ -742,13 +742,25 @@ impl Client {
         initial: bytes::Bytes,
         progress: crate::raw::WriteProgress,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
-        self.exchange_inner(initial, Some(progress))
+        self.exchange_inner(initial, Some(progress), None)
+    }
+
+    /// On a raw connection, qualify ReadyForQuery against the actual write
+    /// of this exact response route's frontend boundary.
+    pub fn exchange_checked(
+        &self,
+        initial: bytes::Bytes,
+        progress: crate::raw::WriteProgress,
+        boundary: crate::raw::ReadyBoundary,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        self.exchange_inner(initial, Some(progress), Some(boundary))
     }
 
     fn exchange_inner(
         &self,
         initial: bytes::Bytes,
         progress: Option<crate::raw::WriteProgress>,
+        boundary: Option<crate::raw::ReadyBoundary>,
     ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
         // Framed delivers groups of already buffered messages. The one-frame
         // reader delivers individual frames, so allow a bounded number
@@ -759,7 +771,7 @@ impl Client {
         } else {
             1
         };
-        let (writer, receiver) = crate::raw::writer(initial, progress);
+        let (writer, receiver) = crate::raw::writer(initial, progress, boundary);
         let responses = self
             .inner
             .send_bounded(RequestMessages::Raw(receiver), buffered)?;

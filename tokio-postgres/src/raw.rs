@@ -18,7 +18,7 @@ use crate::{Client, Connection, Error};
 use bytes::{Bytes, BytesMut};
 use fallible_iterator::FallibleIterator;
 use futures_channel::mpsc;
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use postgres_protocol::message::backend::{Message, NoticeResponseBody, ParameterStatusBody};
 use postgres_protocol::message::frontend;
 use std::collections::VecDeque;
@@ -72,6 +72,12 @@ impl WriteProgress {
     }
     pub(crate) fn final_flushed(&self) {
         self.0.fetch_or(2, Ordering::Release);
+    }
+    pub(crate) fn boundary_written(&self) -> bool {
+        self.0.load(Ordering::Acquire) & 4 != 0
+    }
+    pub(crate) fn mark_boundary_written(&self) {
+        self.0.fetch_or(4, Ordering::Release);
     }
 }
 
@@ -247,9 +253,35 @@ pub async fn connect_raw_frames<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    connect_raw_frames_inner(stream, config, authenticate, false).await
+}
+
+/// A raw one-frame connection that requires the server's reported encoding
+/// to stay UTF8 throughout startup and the session.
+pub async fn connect_raw_frames_utf8<S>(
+    stream: S,
+    config: &RawConfig,
+    authenticate: &mut dyn Authenticate,
+) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    connect_raw_frames_inner(stream, config, authenticate, true).await
+}
+
+async fn connect_raw_frames_inner<S>(
+    stream: S,
+    config: &RawConfig,
+    authenticate: &mut dyn Authenticate,
+    utf8: bool,
+) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let wire = Wire::Raw(RawWire::new(
         MaybeTlsStream::Raw(stream),
         config.max_message,
+        utf8,
     ));
     connect_raw_inner(wire, config, authenticate).await
 }
@@ -564,8 +596,22 @@ fn report_bytes(
     Ok(bytes)
 }
 
-pub(crate) fn writer(initial: Bytes, progress: Option<WriteProgress>) -> (RawWriter, RawReceiver) {
+/// Where a checked raw exchange writes its Query or Sync boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadyBoundary {
+    /// The boundary ends the initial message batch.
+    Initial,
+    /// The owner sends a subsequent boundary through RawWriter::send_boundary.
+    Deferred,
+}
+
+pub(crate) fn writer(
+    initial: Bytes,
+    progress: Option<WriteProgress>,
+    boundary: Option<ReadyBoundary>,
+) -> (RawWriter, RawReceiver) {
     let (sender, rest) = mpsc::channel(0);
+    let ready_progress = boundary.and(progress.clone());
     (
         RawWriter {
             sender,
@@ -573,10 +619,16 @@ pub(crate) fn writer(initial: Bytes, progress: Option<WriteProgress>) -> (RawWri
         },
         RawReceiver {
             initial: Some(match progress {
-                Some(progress) => FrontendMessage::Tracked(initial, progress, false),
+                Some(progress) => FrontendMessage::Tracked(
+                    initial,
+                    progress,
+                    false,
+                    boundary == Some(ReadyBoundary::Initial),
+                ),
                 None => FrontendMessage::Raw(initial),
             }),
             rest,
+            ready_progress,
         },
     )
 }
@@ -596,13 +648,33 @@ impl RawWriter {
 
     /// Mark the write whose flush confirms a caller's completed send.
     pub async fn send_final(&mut self, messages: Bytes, final_write: bool) -> Result<(), Error> {
+        self.send_marked(messages, final_write, false).await
+    }
+
+    /// Writes the sole Sync after an exchange whose initial messages used Flush.
+    pub async fn send_boundary(&mut self, messages: Bytes, final_write: bool) -> Result<(), Error> {
+        self.send_marked(messages, final_write, true).await
+    }
+
+    async fn send_marked(
+        &mut self,
+        messages: Bytes,
+        final_write: bool,
+        boundary: bool,
+    ) -> Result<(), Error> {
         let messages = match &self.progress {
-            Some(progress) => FrontendMessage::Tracked(messages, progress.clone(), final_write),
+            Some(progress) => {
+                FrontendMessage::Tracked(messages, progress.clone(), final_write, boundary)
+            }
             None => FrontendMessage::Raw(messages),
         };
-        self.sender
-            .send(messages)
+        // Cancellation while waiting for capacity must leave the writer
+        // unadmitted. A ready send crosses the channel exactly once.
+        std::future::poll_fn(|cx| Pin::new(&mut self.sender).poll_ready(cx))
             .await
+            .map_err(|_| Error::closed())?;
+        Pin::new(&mut self.sender)
+            .start_send(messages)
             .map_err(|_| Error::closed())
     }
 }
@@ -612,6 +684,7 @@ impl RawWriter {
 pub struct RawReceiver {
     initial: Option<FrontendMessage>,
     rest: mpsc::Receiver<FrontendMessage>,
+    pub(crate) ready_progress: Option<WriteProgress>,
 }
 
 impl Stream for RawReceiver {

@@ -233,3 +233,24 @@ Qualification on Linux with Rust 1.97.0 and nextest 0.9.151, source commit
 | postgres-protocol library | 34 passed, including backend length and protocol 3.2 key and negotiation |
 | tokio-postgres and postgres-protocol strict Clippy | Passed on a standalone fork checkout |
 | Workspace formatting | Passed |
+
+## Qualify raw ReadyForQuery and guard the UTF-8 session
+
+The raw PostgreSQL worker can defer its sole Sync until after a checked SQL
+result or COPY termination. An early ReadyForQuery can otherwise pop that
+request's native route before any transport write commits the synchronization.
+`Client::exchange_checked` carries the boundary in the original WriteProgress
+and the raw reader latches its proof when it first reads the Ready type byte.
+The writer stays paused while an ineligible marker completes bounded parsing.
+Only an eligible, checked frame can settle the route. Upstream sends Sync with
+extended queries and has no caller-controlled raw writer or deferred boundary.
+
+The supplied-stream startup and active/idle parser share an opt-in UTF8 guard.
+A valid incompatible client_encoding status fails before it is routed or more
+SQL is written. The typed cause exposes the checked peer value separately from
+its fixed error string. Existing raw and ordinary upstream callers retain their
+encoding policy. Upstream keeps startup statuses and updates connection state
+without this caller-specific refusal.
+
+The raw scripted tests cover a Ready type byte before a newly runnable Sync,
+and incompatible startup and idle settings before queued SQL.
