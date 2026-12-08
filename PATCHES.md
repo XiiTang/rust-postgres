@@ -1,14 +1,23 @@
 # Boundless patches
 
-Base: upstream `rust-postgres/rust-postgres` tag `tokio-postgres-v0.7.18`, commit
-`f1cb6ec0d5766b136cbd68f3010d64142a5daa66` (postgres-protocol 0.6.12,
-postgres-types 0.2.14; full upstream history retained). Branch: `boundless`.
+Base: upstream `rust-postgres/rust-postgres` tag `tokio-postgres-v0.7.19`, commit
+`187fa1a7` (postgres-protocol 0.6.13, postgres-types 0.2.15; full upstream
+history retained). Branch: `boundless`. The patches were written on
+`tokio-postgres-v0.7.18` (`f1cb6ec0`) and moved onto 0.7.19 as one squashed
+commit without conflicts; their earlier history stays reachable from
+`boundless`. Line references to `f1cb6ec0` below describe that earlier base.
 
 Boundless's PostgreSQL driver supplies a stream it has already dialed and
 secured, answers every authentication request itself and exchanges extended- and
 simple-protocol messages one request at a time. The library keeps framing,
 message order and the connection's bookkeeping. Upstream behaviour of the
 existing APIs is unchanged.
+
+Removed entries: `raw::connect_raw_with` (the startup on the standard framed
+wire) and `raw::connect_raw_frames` (one-frame I/O without the UTF8 encoding
+check) had no Boundless caller. Their startup regressions in `tests/raw.rs`
+drive `connect_raw_frames_utf8`. Upstream's ordinary connection still builds
+the standard wire.
 
 Changes:
 
@@ -31,7 +40,7 @@ Changes:
   parse error whose cause is `MessageTooLarge`. A header the codec cannot read is
   a parse error too, not an I/O one. Upstream paths keep no maximum.
   Regression: `a_message_longer_than_the_maximum_is_refused_from_its_header`.
-- **Caller-authenticated startup.** `raw::connect_raw_with` starts a connection
+- **Caller-authenticated startup.** `raw::connect_raw_frames_utf8` starts a connection
   on a supplied, already secured stream: it sends the configured parameters
   after `client_encoding=UTF8`, with no user name derived from the operating
   system; passes every authentication request, AuthenticationOk included, to
@@ -142,7 +151,7 @@ Upstream on this error path: `connect_raw::read_info` (f1cb6ec0
 and pushes notices onto `StartupStream::delayed`; an ErrorResponse, EOF or
 I/O error returns `Err` and drops both. Upstream's paths are unchanged.
 
-Change: `connect_raw_with` returns `Result<_, StartupFailure>`, where
+Change: the raw startup (now `connect_raw_frames_utf8`) returns `Result<_, StartupFailure>`, where
 `StartupFailure { error, parameters, notices }` carries the startup's own
 error and what it kept before it, in order, within `max_retained` and
 `max_parameters`. A message past a bound, or one that does not parse, is
@@ -162,7 +171,7 @@ change, all 8 pass.
 ## Retired socket/codec EOF rewrite
 
 The batch-C socket-EOF and PostgresCodec::decode_eof changes are retired. The
-public connect_raw_with API takes the stream supplied by Boundless. While the
+public raw startup takes the stream supplied by Boundless. While the
 connection is Active, every read requires backend message input; the native
 poll_read returns without reading after local Terminate changes that state.
 There is no EOF-delimited backend message. The codec emits buffered complete
@@ -188,8 +197,8 @@ Boundless-only replacement is verified by the rebased integration run.
 
 ## One-frame PostgreSQL I/O and native startup bounds
 
-Boundless uses `raw::connect_raw_frames` for its authenticated supplied
-stream. The fork checks the selected size against the five-byte header before
+Boundless uses `raw::connect_raw_frames_utf8` for its authenticated
+supplied stream. The fork checks the selected size against the five-byte header before
 allocating one frame. The live response gate leaves the peer unread until
 there is queue room. A progress-observed exchange requests 32 slots and the
 single sender adds one. Idle errors and startup version negotiation leave the
@@ -209,8 +218,7 @@ field-weight and ParameterStatus occurrence checks keep their own facts.
 The new slot refusal returns `StartupTooLarge` with the actual slot-byte
 limit and attempted size. The startup parameter encoding checks its signed
 length before allocation. The supplied authentication callback still supplies
-its own response backing. The standard `connect_raw_with` entry keeps
-the standard wire and owned startup error forms.
+its own response backing.
 
 Upstream uses [Framed for grouped reads and buffered
 writes](https://github.com/rust-postgres/rust-postgres/blob/f1cb6ec0d5766b136cbd68f3010d64142a5daa66/tokio-postgres/src/codec.rs)

@@ -6,7 +6,7 @@
 //! order, bounds each backend message by `RawConfig::max_message` and what
 //! the startup keeps by `RawConfig::max_retained` and
 //! `RawConfig::max_parameters`.
-use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, PostgresCodec, read_error};
+use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, read_error};
 use crate::config::{SslMode, SslNegotiation};
 use crate::error::{
     DbError, ProtocolVersionUnsupported, StartupTooLarge, StartupTooManyParameters,
@@ -31,7 +31,6 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::Framed;
 
 /// Parameter to the response channel for a progress-observed raw exchange.
 /// Its single sender has one additional slot.
@@ -224,40 +223,13 @@ where
     }
 }
 
-/// Starts a connection on `stream`, which the caller has already secured:
-/// sends the startup message, has `authenticate` answer every authentication
-/// request and reads the server's report through its first ReadyForQuery.
-/// The user name is whatever `config.parameters` gives; none is derived.
-/// A failure keeps the parameters and notices read before it.
-pub async fn connect_raw_with<S>(
-    stream: S,
-    config: &RawConfig,
-    authenticate: &mut dyn Authenticate,
-) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let wire = Wire::Standard(Framed::new(
-        MaybeTlsStream::Raw(stream),
-        PostgresCodec::new(config.max_message),
-    ));
-    connect_raw_inner(wire, config, authenticate).await
-}
-
-/// Starts on one-frame reads and direct writes, keeping raw startup errors.
-pub async fn connect_raw_frames<S>(
-    stream: S,
-    config: &RawConfig,
-    authenticate: &mut dyn Authenticate,
-) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    connect_raw_frames_inner(stream, config, authenticate, false).await
-}
-
-/// A raw one-frame connection that requires the server's reported encoding
-/// to stay UTF8 throughout startup and the session.
+/// Starts a connection on `stream`, which the caller has already secured, on
+/// one-frame reads and direct writes: sends the startup message, has
+/// `authenticate` answer every authentication request and reads the server's
+/// report through its first ReadyForQuery. The user name is whatever
+/// `config.parameters` gives; none is derived. The server's reported client
+/// encoding must stay UTF8 throughout startup and the session. A failure
+/// keeps the parameters and notices read before it.
 pub async fn connect_raw_frames_utf8<S>(
     stream: S,
     config: &RawConfig,
@@ -266,22 +238,10 @@ pub async fn connect_raw_frames_utf8<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    connect_raw_frames_inner(stream, config, authenticate, true).await
-}
-
-async fn connect_raw_frames_inner<S>(
-    stream: S,
-    config: &RawConfig,
-    authenticate: &mut dyn Authenticate,
-    utf8: bool,
-) -> Result<(Client, Connection<S, NoTlsStream>, Startup), StartupFailure>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
     let wire = Wire::Raw(RawWire::new(
         MaybeTlsStream::Raw(stream),
         config.max_message,
-        utf8,
+        true,
     ));
     connect_raw_inner(wire, config, authenticate).await
 }
@@ -725,7 +685,7 @@ impl RawResponses {
     }
 
     /// Read a message with its complete wire length, type byte included.
-    /// On a connection opened by [`connect_raw_frames`], each message
+    /// On a connection opened by [`connect_raw_frames_utf8`], each message
     /// that retains its frame retains exactly one frame of this size.
     pub async fn next_with_len(&mut self) -> Result<Option<(Message, usize)>, Error> {
         if self.done {

@@ -11,7 +11,7 @@ use tokio_postgres::error::{
 };
 use tokio_postgres::raw::{
     Authenticate, AuthenticationRequest, AuthenticationResponse, BoxError, RawConfig,
-    WriteProgress, connect_raw_frames, connect_raw_with,
+    WriteProgress, connect_raw_frames_utf8,
 };
 use tokio_postgres::{AsyncMessage, Connection};
 
@@ -117,9 +117,10 @@ async fn started(
         peer.write_all(&reply).await.unwrap();
         peer
     });
-    let (client, connection, _) = connect_raw_with(client_side, &config(0, 1 << 16), authenticate)
-        .await
-        .unwrap();
+    let (client, connection, _) =
+        connect_raw_frames_utf8(client_side, &config(0, 1 << 16), authenticate)
+            .await
+            .unwrap();
     (client, connection, server.await.unwrap())
 }
 
@@ -145,7 +146,7 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
     });
     let mut recorder = Recorder::default();
     let (_client, connection, startup) =
-        connect_raw_frames(client_side, &config(2, 1 << 16), &mut recorder)
+        connect_raw_frames_utf8(client_side, &config(2, 1 << 16), &mut recorder)
             .await
             .unwrap();
     // The caller keeps the parameters; the connection keeps none.
@@ -174,7 +175,7 @@ async fn negotiate_protocol_version_ends_the_startup() {
         peer.write_all(&message(b'v', &body)).await.unwrap();
         peer
     });
-    let error = connect_raw_with(client_side, &config(2, 1 << 16), &mut Recorder::default())
+    let error = connect_raw_frames_utf8(client_side, &config(2, 1 << 16), &mut Recorder::default())
         .await
         .err()
         .unwrap()
@@ -201,7 +202,7 @@ async fn one_frame_startup_keeps_the_raw_version_facts() {
             }
             peer.write_all(&message(b'v', &body)).await.unwrap();
         });
-        let failed = connect_raw_frames(client, &config(2, 4096), &mut Recorder::default())
+        let failed = connect_raw_frames_utf8(client, &config(2, 4096), &mut Recorder::default())
             .await
             .err()
             .unwrap();
@@ -228,7 +229,7 @@ async fn a_message_longer_than_the_maximum_is_refused_from_its_header() {
         peer.write_all(&header).await.unwrap();
         peer
     });
-    let error = connect_raw_frames(client_side, &config(0, 1024), &mut Recorder::default())
+    let error = connect_raw_frames_utf8(client_side, &config(0, 1024), &mut Recorder::default())
         .await
         .err()
         .unwrap()
@@ -264,7 +265,7 @@ async fn startup_notices_and_parameters_past_the_maximum_end_the_startup() {
     });
     let mut config = config(0, 1 << 16);
     config.max_retained = 40;
-    let failed = connect_raw_with(client_side, &config, &mut Recorder::default())
+    let failed = connect_raw_frames_utf8(client_side, &config, &mut Recorder::default())
         .await
         .err()
         .unwrap();
@@ -307,7 +308,7 @@ async fn one_frame_startup_bounds_notice_slots_and_keeps_the_first() {
             reply.extend(ready());
             peer.write_all(&reply).await.unwrap();
         });
-        let started = connect_raw_frames(client, &config, &mut Recorder::default()).await;
+        let started = connect_raw_frames_utf8(client, &config, &mut Recorder::default()).await;
         server.await.unwrap();
         if second {
             let failed = started.err().unwrap();
@@ -359,7 +360,7 @@ async fn startup_with_parameters(
         peer
     });
     let mut recorder = Recorder::default();
-    let mut started = Box::pin(connect_raw_with(client_side, config, &mut recorder));
+    let mut started = Box::pin(connect_raw_frames_utf8(client_side, config, &mut recorder));
     if count <= config.max_parameters {
         tokio::select! { biased;
             _ = &mut started => panic!("startup escaped before ReadyForQuery"),
@@ -421,7 +422,7 @@ async fn malformed_startup_parameter_keeps_parse_precedence() {
         });
         let mut config = config(0, 1 << 16);
         config.max_parameters = 1;
-        let error = connect_raw_with(client_side, &config, &mut Recorder::default())
+        let error = connect_raw_frames_utf8(client_side, &config, &mut Recorder::default())
             .await
             .err()
             .unwrap()
@@ -469,10 +470,11 @@ async fn a_failed_startup_keeps_what_it_read() {
             }
             peer.write_all(&reply).await.unwrap();
         });
-        let failed = connect_raw_with(client_side, &config(0, 1 << 16), &mut Recorder::default())
-            .await
-            .err()
-            .unwrap();
+        let failed =
+            connect_raw_frames_utf8(client_side, &config(0, 1 << 16), &mut Recorder::default())
+                .await
+                .err()
+                .unwrap();
         server.await.unwrap();
         assert_eq!(
             failed.parameters,
@@ -514,7 +516,7 @@ async fn one_frame_exchange_reports_the_size_and_write_progress() {
         assert_eq!(read_message(&mut peer).await.0, b'X');
     });
     let (client, connection, _) =
-        connect_raw_frames(client, &config(0, 4096), &mut Recorder::default())
+        connect_raw_frames_utf8(client, &config(0, 4096), &mut Recorder::default())
             .await
             .unwrap();
     let connection = tokio::spawn(connection);
@@ -624,13 +626,15 @@ async fn ready_type_byte_latches_the_original_write_proof() {
     let (stream, mut peer) = tokio::io::duplex(4096);
     let options = config(0, 4096);
     let mut recorder = Recorder::default();
-    let (connected, ()) =
-        tokio::join!(connect_raw_frames(stream, &options, &mut recorder), async {
+    let (connected, ()) = tokio::join!(
+        connect_raw_frames_utf8(stream, &options, &mut recorder),
+        async {
             read_startup(&mut peer).await;
             peer.write_all(&[message(b'R', &0i32.to_be_bytes()), ready()].concat())
                 .await
                 .unwrap();
-        });
+        }
+    );
     let (client, mut connection, _) = connected.unwrap();
     let progress = WriteProgress::default();
     let (mut writer, _responses) = client
