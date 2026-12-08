@@ -32,6 +32,19 @@ pub const PARAMETER_STATUS_TAG: u8 = b'S';
 pub const PARAMETER_DESCRIPTION_TAG: u8 = b't';
 pub const ROW_DESCRIPTION_TAG: u8 = b'T';
 pub const READY_FOR_QUERY_TAG: u8 = b'Z';
+pub const NEGOTIATE_PROTOCOL_VERSION_TAG: u8 = b'v';
+
+/// A ReadyForQuery body without one valid transaction status byte.
+#[derive(Debug)]
+pub struct InvalidReadyForQuery;
+
+impl std::fmt::Display for InvalidReadyForQuery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("invalid ReadyForQuery status")
+    }
+}
+
+impl std::error::Error for InvalidReadyForQuery {}
 
 #[derive(Debug, Copy, Clone)]
 pub struct Header {
@@ -96,6 +109,7 @@ pub enum Message {
     DataRow(DataRowBody),
     EmptyQueryResponse,
     ErrorResponse(ErrorResponseBody),
+    NegotiateProtocolVersion(NegotiateProtocolVersionBody),
     NoData,
     NoticeResponse(NoticeResponseBody),
     NotificationResponse(NotificationResponseBody),
@@ -108,6 +122,46 @@ pub enum Message {
 }
 
 impl Message {
+    /// Whether this message borrows bytes from its input frame.
+    pub fn retains_frame(&self) -> bool {
+        match self {
+            Self::AuthenticationCleartextPassword
+            | Self::AuthenticationGss
+            | Self::AuthenticationKerberosV5
+            | Self::AuthenticationMd5Password(_)
+            | Self::AuthenticationOk
+            | Self::AuthenticationScmCredential
+            | Self::AuthenticationSspi
+            | Self::BindComplete
+            | Self::CloseComplete
+            | Self::CopyDone
+            | Self::EmptyQueryResponse
+            | Self::NoData
+            | Self::ParseComplete
+            | Self::PortalSuspended
+            | Self::ReadyForQuery(_) => false,
+            Self::AuthenticationGssContinue(body) => !body.0.is_empty(),
+            Self::AuthenticationSasl(body) => !body.0.is_empty(),
+            Self::AuthenticationSaslContinue(body) => !body.0.is_empty(),
+            Self::AuthenticationSaslFinal(body) => !body.0.is_empty(),
+            Self::BackendKeyData(body) => !body.secret_key.is_empty(),
+            Self::CommandComplete(body) => !body.tag.is_empty(),
+            Self::CopyData(body) => !body.storage.is_empty(),
+            Self::CopyInResponse(body) => !body.storage.is_empty(),
+            Self::CopyOutResponse(body) => !body.storage.is_empty(),
+            Self::DataRow(body) => !body.storage.is_empty(),
+            Self::ErrorResponse(body) => !body.storage.is_empty(),
+            Self::NegotiateProtocolVersion(body) => !body.storage.is_empty(),
+            Self::NoticeResponse(body) => !body.storage.is_empty(),
+            Self::NotificationResponse(body) => {
+                !body.channel.is_empty() || !body.message.is_empty()
+            }
+            Self::ParameterDescription(body) => !body.storage.is_empty(),
+            Self::ParameterStatus(body) => !body.name.is_empty() || !body.value.is_empty(),
+            Self::RowDescription(body) => !body.storage.is_empty(),
+        }
+    }
+
     #[inline]
     pub fn parse(buf: &mut BytesMut) -> io::Result<Option<Message>> {
         if buf.len() < 5 {
@@ -116,7 +170,6 @@ impl Message {
             return Ok(None);
         }
 
-        let tag = buf[0];
         let len = (&buf[1..5]).read_u32::<BigEndian>().unwrap();
 
         if len < 4 {
@@ -133,11 +186,26 @@ impl Message {
             return Ok(None);
         }
 
+        Self::parse_frame(buf.split_to(total_len).freeze()).map(Some)
+    }
+
+    /// Parse one complete owned frame. Any parsed view retains the frame's
+    /// backing, including a caller's storage owner attached to its Bytes.
+    pub fn parse_frame(frame: Bytes) -> io::Result<Message> {
+        let header = Header::parse(&frame)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete message header")
+        })?;
+        if frame.len() != header.len() as usize + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete message",
+            ));
+        }
+        let tag = header.tag();
         let mut buf = Buffer {
-            bytes: buf.split_to(total_len).freeze(),
+            bytes: frame,
             idx: 5,
         };
-
         let message = match tag {
             PARSE_COMPLETE_TAG => Message::ParseComplete,
             BIND_COMPLETE_TAG => Message::BindComplete,
@@ -193,10 +261,36 @@ impl Message {
             EMPTY_QUERY_RESPONSE_TAG => Message::EmptyQueryResponse,
             BACKEND_KEY_DATA_TAG => {
                 let process_id = buf.read_i32::<BigEndian>()?;
-                let secret_key = buf.read_i32::<BigEndian>()?;
+                // Protocol 3.0 sends a 4-byte key; 3.2 a key of 4 to 256 bytes.
+                let secret_key = buf.read_all();
+                if !(4..=256).contains(&secret_key.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid BackendKeyData secret key length",
+                    ));
+                }
                 Message::BackendKeyData(BackendKeyDataBody {
                     process_id,
                     secret_key,
+                })
+            }
+            NEGOTIATE_PROTOCOL_VERSION_TAG => {
+                // The whole version, the major in its high 16 bits, as every
+                // server sends it and libpq reads it.
+                let version = buf.read_u32::<BigEndian>()?;
+                if version >> 16 != 3 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "NegotiateProtocolVersion names a protocol other than 3",
+                    ));
+                }
+                let newest_minor_version = version as u16;
+                let len = buf.read_i32::<BigEndian>()?;
+                let storage = buf.read_all();
+                Message::NegotiateProtocolVersion(NegotiateProtocolVersionBody {
+                    newest_minor_version,
+                    len,
+                    storage,
                 })
             }
             NO_DATA_TAG => Message::NoData,
@@ -256,6 +350,12 @@ impl Message {
                 Message::RowDescription(RowDescriptionBody { storage, len })
             }
             READY_FOR_QUERY_TAG => {
+                if !matches!(buf.slice(), [b'I' | b'T' | b'E']) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        InvalidReadyForQuery,
+                    ));
+                }
                 let status = buf.read_u8()?;
                 Message::ReadyForQuery(ReadyForQueryBody { status })
             }
@@ -274,7 +374,7 @@ impl Message {
             ));
         }
 
-        Ok(Some(message))
+        Ok(message)
     }
 }
 
@@ -407,7 +507,7 @@ impl AuthenticationSaslFinalBody {
 
 pub struct BackendKeyDataBody {
     process_id: i32,
-    secret_key: i32,
+    secret_key: Bytes,
 }
 
 impl BackendKeyDataBody {
@@ -416,9 +516,70 @@ impl BackendKeyDataBody {
         self.process_id
     }
 
+    /// The first four bytes of the secret key, which is the whole key under
+    /// protocol 3.0.
     #[inline]
     pub fn secret_key(&self) -> i32 {
-        self.secret_key
+        i32::from_be_bytes(self.secret_key[..4].try_into().unwrap())
+    }
+
+    /// The whole secret key: 4 bytes under protocol 3.0, up to 256 under 3.2.
+    #[inline]
+    pub fn secret_key_bytes(&self) -> &[u8] {
+        &self.secret_key
+    }
+}
+
+/// The server's answer to a startup request naming a minor protocol version
+/// or `_pq_.` options it does not support.
+pub struct NegotiateProtocolVersionBody {
+    newest_minor_version: u16,
+    len: i32,
+    storage: Bytes,
+}
+
+impl NegotiateProtocolVersionBody {
+    /// The newest minor version of protocol 3 the server supports.
+    #[inline]
+    pub fn newest_minor_version(&self) -> u16 {
+        self.newest_minor_version
+    }
+
+    /// The protocol options the server did not recognize.
+    #[inline]
+    pub fn options(&self) -> NegotiatedOptions<'_> {
+        NegotiatedOptions {
+            buf: &self.storage,
+            remaining: self.len,
+        }
+    }
+}
+
+pub struct NegotiatedOptions<'a> {
+    buf: &'a [u8],
+    remaining: i32,
+}
+
+impl<'a> FallibleIterator for NegotiatedOptions<'a> {
+    type Item = &'a str;
+    type Error = io::Error;
+
+    #[inline]
+    fn next(&mut self) -> io::Result<Option<&'a str>> {
+        if self.remaining <= 0 {
+            if self.buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid message length: options remaining",
+            ));
+        }
+        self.remaining -= 1;
+        let end = find_null(self.buf, 0)?;
+        let option = get_str(&self.buf[..end])?;
+        self.buf = &self.buf[end + 1..];
+        Ok(Some(option))
     }
 }
 
@@ -900,4 +1061,82 @@ fn find_null(buf: &[u8], start: usize) -> io::Result<usize> {
 #[inline]
 fn get_str(buf: &[u8]) -> io::Result<&str> {
     str::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(tag: u8, body: &[u8]) -> Message {
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&[tag]);
+        buf.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+        buf.extend_from_slice(body);
+        Message::parse(&mut buf).unwrap().unwrap()
+    }
+
+    #[test]
+    fn backend_key_data_keeps_a_protocol_3_2_key_whole() {
+        let mut body = 7i32.to_be_bytes().to_vec();
+        body.extend_from_slice(&[9; 32]);
+        let Message::BackendKeyData(key) = message(BACKEND_KEY_DATA_TAG, &body) else {
+            panic!("not BackendKeyData");
+        };
+        assert_eq!(key.process_id(), 7);
+        assert_eq!(key.secret_key_bytes(), &[9; 32]);
+    }
+
+    #[test]
+    fn backend_key_data_refuses_a_key_outside_4_to_256_bytes() {
+        for len in [3, 257] {
+            let mut body = 7i32.to_be_bytes().to_vec();
+            body.extend(std::iter::repeat_n(1, len));
+            let mut buf = BytesMut::new();
+            buf.extend_from_slice(&[BACKEND_KEY_DATA_TAG]);
+            buf.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+            buf.extend_from_slice(&body);
+            assert!(Message::parse(&mut buf).is_err());
+        }
+    }
+
+    #[test]
+    fn negotiate_protocol_version_names_the_newest_minor_and_unknown_options() {
+        let negotiated = |version: u32| {
+            let mut body = version.to_be_bytes().to_vec();
+            body.extend_from_slice(&1i32.to_be_bytes());
+            body.extend_from_slice(b"_pq_.example\0");
+            let mut buf = BytesMut::from(&[NEGOTIATE_PROTOCOL_VERSION_TAG][..]);
+            buf.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+            buf.extend_from_slice(&body);
+            Message::parse(&mut buf)
+        };
+        // PostgreSQL 14 sends PG_PROTOCOL_LATEST, 3.0; a major other than 3
+        // is refused.
+        assert!(negotiated(2 << 16).is_err());
+        let Ok(Some(Message::NegotiateProtocolVersion(negotiated))) = negotiated(3 << 16) else {
+            panic!("not NegotiateProtocolVersion");
+        };
+        assert_eq!(negotiated.newest_minor_version(), 0);
+        assert_eq!(
+            negotiated.options().collect::<Vec<_>>().unwrap(),
+            ["_pq_.example"]
+        );
+    }
+}
+#[test]
+fn ready_for_query_accepts_only_transaction_status_bytes() {
+    for status in [b'I', b'T', b'E', b'X'] {
+        let frame = Bytes::from(vec![READY_FOR_QUERY_TAG, 0, 0, 0, 5, status]);
+        match Message::parse_frame(frame) {
+            Ok(Message::ReadyForQuery(body)) => {
+                assert_ne!(status, b'X');
+                assert_eq!(body.status(), status);
+            }
+            Err(error) => {
+                assert_eq!(status, b'X');
+                assert!(error.get_ref().unwrap().is::<InvalidReadyForQuery>());
+            }
+            _ => panic!("expected a ReadyForQuery"),
+        }
+    }
 }

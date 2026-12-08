@@ -62,6 +62,10 @@ impl Responses {
     pub async fn next(&mut self) -> Result<Message, Error> {
         future::poll_fn(|cx| self.poll_next(cx)).await
     }
+
+    pub(crate) fn into_receiver(self) -> mpsc::Receiver<BackendMessages> {
+        self.receiver
+    }
 }
 
 /// A cache of type info and prepared statements for fetching type info
@@ -94,7 +98,11 @@ pub struct InnerClient {
 
 impl InnerClient {
     pub fn send(&self, messages: RequestMessages) -> Result<Responses, Error> {
-        let (sender, receiver) = mpsc::channel(1);
+        self.send_bounded(messages, 1)
+    }
+
+    fn send_bounded(&self, messages: RequestMessages, buffered: usize) -> Result<Responses, Error> {
+        let (sender, receiver) = mpsc::channel(buffered);
         let request = Request { messages, sender };
         self.sender
             .unbounded_send(request)
@@ -714,6 +722,63 @@ impl Client {
     /// attributes.
     pub fn build_transaction(&mut self) -> TransactionBuilder<'_> {
         TransactionBuilder::new(self)
+    }
+
+    /// Writes `initial`, one or more frontend messages, as one request, and
+    /// returns the writer of what follows it and every backend message that
+    /// answers it, through its ReadyForQuery. No other request is written
+    /// while the writer is held. Notices and parameter statuses arriving while
+    /// it is in flight are among its responses.
+    pub fn exchange(
+        &self,
+        initial: bytes::Bytes,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        self.exchange_inner(initial, None, None)
+    }
+
+    /// Start a raw exchange with a transport write observer.
+    pub fn exchange_with_progress(
+        &self,
+        initial: bytes::Bytes,
+        progress: crate::raw::WriteProgress,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        self.exchange_inner(initial, Some(progress), None)
+    }
+
+    /// On a raw connection, qualify ReadyForQuery against the actual write
+    /// of this exact response route's frontend boundary.
+    pub fn exchange_checked(
+        &self,
+        initial: bytes::Bytes,
+        progress: crate::raw::WriteProgress,
+        boundary: crate::raw::ReadyBoundary,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        self.exchange_inner(initial, Some(progress), Some(boundary))
+    }
+
+    fn exchange_inner(
+        &self,
+        initial: bytes::Bytes,
+        progress: Option<crate::raw::WriteProgress>,
+        boundary: Option<crate::raw::ReadyBoundary>,
+    ) -> Result<(crate::raw::RawWriter, crate::raw::RawResponses), Error> {
+        // Framed delivers groups of already buffered messages. The one-frame
+        // reader delivers individual frames, so allow a bounded number
+        // in custody before waiting on the consumer. This makes a peer end
+        // observable when delivery of an earlier item is blocked.
+        let buffered = if progress.is_some() {
+            crate::raw::RESPONSE_BUFFER
+        } else {
+            1
+        };
+        let (writer, receiver) = crate::raw::writer(initial, progress, boundary);
+        let responses = self
+            .inner
+            .send_bounded(RequestMessages::Raw(receiver), buffered)?;
+        Ok((
+            writer,
+            crate::raw::RawResponses::new(responses.into_receiver()),
+        ))
     }
 
     /// Constructs a cancellation token that can later be used to request cancellation of a query running on the

@@ -1,12 +1,14 @@
-use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, PostgresCodec};
+use crate::codec::{BackendMessage, BackendMessages, FrontendMessage, read_error};
 use crate::copy_in::CopyInReceiver;
 use crate::error::DbError;
 use crate::maybe_tls_stream::MaybeTlsStream;
+use crate::raw::RawReceiver;
+use crate::raw_wire::Wire;
 use crate::{AsyncMessage, Error, Notification};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use futures_channel::mpsc;
-use futures_util::{Sink, Stream, StreamExt, stream::FusedStream};
+use futures_util::{Sink, StreamExt, stream::FusedStream};
 use log::{info, trace};
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
@@ -15,11 +17,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::Framed;
 
 pub enum RequestMessages {
     Single(FrontendMessage),
     CopyIn(CopyInReceiver),
+    Raw(RawReceiver),
 }
 
 pub struct Request {
@@ -29,6 +31,10 @@ pub struct Request {
 
 pub struct Response {
     sender: mpsc::Sender<BackendMessages>,
+    /// A raw exchange, which the notices and parameter statuses arriving
+    /// while it is in flight follow.
+    raw: bool,
+    ready_progress: Option<crate::raw::WriteProgress>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -47,8 +53,10 @@ enum State {
 /// occurred, or because its associated `Client` has dropped and all outstanding work has completed.
 #[must_use = "futures do nothing unless polled"]
 pub struct Connection<S, T> {
-    stream: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
-    parameters: HashMap<String, String>,
+    stream: Wire<MaybeTlsStream<S, T>>,
+    /// The latest value of each parameter status; a raw connection keeps
+    /// none, leaving them to its caller.
+    parameters: Option<HashMap<String, String>>,
     receiver: mpsc::UnboundedReceiver<Request>,
     pending_request: Option<RequestMessages>,
     pending_responses: VecDeque<BackendMessage>,
@@ -62,9 +70,9 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     pub(crate) fn new(
-        stream: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
+        stream: Wire<MaybeTlsStream<S, T>>,
         pending_responses: VecDeque<BackendMessage>,
-        parameters: HashMap<String, String>,
+        parameters: Option<HashMap<String, String>>,
         receiver: mpsc::UnboundedReceiver<Request>,
     ) -> Connection<S, T> {
         Connection {
@@ -87,9 +95,15 @@ where
             return Poll::Ready(Some(Ok(message)));
         }
 
-        Pin::new(&mut self.stream)
-            .poll_next(cx)
-            .map(|o| o.map(|r| r.map_err(Error::io)))
+        let ready_allowed = self.responses.front().is_some_and(|response| {
+            response
+                .ready_progress
+                .as_ref()
+                .is_none_or(crate::raw::WriteProgress::boundary_written)
+        });
+        self.stream
+            .read_response(cx, ready_allowed)
+            .map(|o| o.map(|r| r.map_err(read_error)))
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>) -> Result<Option<AsyncMessage>, Error> {
@@ -99,6 +113,14 @@ where
         }
 
         loop {
+            // A complete frame must have a receiver before reading it.
+            // Stopping the stream can then discard only a partial frame.
+            if matches!(self.stream, Wire::Raw(_))
+                && let Some(response) = self.responses.front_mut()
+                && response.sender.poll_ready(cx).is_pending()
+            {
+                return Ok(None);
+            }
             let message = match self.poll_response(cx)? {
                 Poll::Ready(Some(message)) => message,
                 Poll::Ready(None) => return Err(Error::closed()),
@@ -109,24 +131,62 @@ where
             };
 
             let (mut messages, request_complete) = match message {
+                BackendMessage::Informational(messages) => {
+                    let message = messages.peek().map_err(Error::parse)?;
+                    if let (Some(Message::ParameterStatus(body)), Some(parameters)) =
+                        (&message, &mut self.parameters)
+                    {
+                        parameters.insert(
+                            body.name().map_err(Error::parse)?.to_string(),
+                            body.value().map_err(Error::parse)?.to_string(),
+                        );
+                    }
+                    if self.responses.front().is_some_and(|response| response.raw) {
+                        (messages, false)
+                    } else {
+                        if matches!(self.stream, Wire::Raw(_)) {
+                            return message
+                                .map(|message| {
+                                    AsyncMessage::Raw(crate::raw::RawEvent(std::sync::Arc::new(
+                                        message,
+                                    )))
+                                })
+                                .map(Some)
+                                .ok_or_else(Error::unexpected_message);
+                        }
+                        match message {
+                            Some(Message::NoticeResponse(body)) => {
+                                let error =
+                                    DbError::parse(&mut body.fields()).map_err(Error::parse)?;
+                                return Ok(Some(AsyncMessage::Notice(error)));
+                            }
+                            Some(Message::ParameterStatus(body)) => {
+                                return Ok(Some(AsyncMessage::Parameter {
+                                    name: body.name().map_err(Error::parse)?.to_string(),
+                                    value: body.value().map_err(Error::parse)?.to_string(),
+                                }));
+                            }
+                            _ => return Err(Error::unexpected_message()),
+                        }
+                    }
+                }
+                // A notice the startup read before the connection began.
                 BackendMessage::Async(Message::NoticeResponse(body)) => {
                     let error = DbError::parse(&mut body.fields()).map_err(Error::parse)?;
                     return Ok(Some(AsyncMessage::Notice(error)));
                 }
                 BackendMessage::Async(Message::NotificationResponse(body)) => {
+                    if matches!(self.stream, Wire::Raw(_)) {
+                        return Ok(Some(AsyncMessage::Raw(crate::raw::RawEvent(
+                            std::sync::Arc::new(Message::NotificationResponse(body)),
+                        ))));
+                    }
                     let notification = Notification {
                         process_id: body.process_id(),
                         channel: body.channel().map_err(Error::parse)?.to_string(),
                         payload: body.message().map_err(Error::parse)?.to_string(),
                     };
                     return Ok(Some(AsyncMessage::Notification(notification)));
-                }
-                BackendMessage::Async(Message::ParameterStatus(body)) => {
-                    self.parameters.insert(
-                        body.name().map_err(Error::parse)?.to_string(),
-                        body.value().map_err(Error::parse)?.to_string(),
-                    );
-                    continue;
                 }
                 BackendMessage::Async(_) => unreachable!(),
                 BackendMessage::Normal {
@@ -138,6 +198,9 @@ where
             let mut response = match self.responses.pop_front() {
                 Some(response) => response,
                 None => match messages.next().map_err(Error::parse)? {
+                    Some(Message::ErrorResponse(error)) if matches!(self.stream, Wire::Raw(_)) => {
+                        return Err(Error::raw_db(error));
+                    }
                     Some(Message::ErrorResponse(error)) => return Err(Error::db(error)),
                     _ => return Err(Error::unexpected_message()),
                 },
@@ -158,6 +221,8 @@ where
                 }
                 Poll::Pending => {
                     self.responses.push_front(response);
+                    // A message already paged out of an informational one
+                    // keeps its place as an ordinary part of the response.
                     self.pending_responses.push_back(BackendMessage::Normal {
                         messages,
                         request_complete,
@@ -184,6 +249,11 @@ where
                 trace!("polled new request");
                 self.responses.push_back(Response {
                     sender: request.sender,
+                    raw: matches!(request.messages, RequestMessages::Raw(_)),
+                    ready_progress: match &request.messages {
+                        RequestMessages::Raw(receiver) => receiver.ready_progress.clone(),
+                        _ => None,
+                    },
                 });
                 Poll::Ready(Some(request.messages))
             }
@@ -258,6 +328,24 @@ where
                         .map_err(Error::io)?;
                     self.pending_request = Some(RequestMessages::CopyIn(receiver));
                 }
+                RequestMessages::Raw(mut receiver) => {
+                    let message = match receiver.poll_next_unpin(cx) {
+                        Poll::Ready(Some(message)) => message,
+                        Poll::Ready(None) => {
+                            trace!("poll_write: finished raw request");
+                            continue;
+                        }
+                        Poll::Pending => {
+                            trace!("poll_write: waiting on raw writer");
+                            self.pending_request = Some(RequestMessages::Raw(receiver));
+                            return Ok(true);
+                        }
+                    };
+                    Pin::new(&mut self.stream)
+                        .start_send(message)
+                        .map_err(Error::io)?;
+                    self.pending_request = Some(RequestMessages::Raw(receiver));
+                }
             }
         }
     }
@@ -293,9 +381,10 @@ where
         }
     }
 
-    /// Returns the value of a runtime parameter for this connection.
+    /// Returns the value of a runtime parameter for this connection; always
+    /// `None` for a raw connection, which keeps none.
     pub fn parameter(&self, name: &str) -> Option<&str> {
-        self.parameters.get(name).map(|s| &**s)
+        self.parameters.as_ref()?.get(name).map(|s| &**s)
     }
 
     fn poll_message_inner(
@@ -303,6 +392,9 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<AsyncMessage, Error>>> {
         let message = self.poll_read(cx)?;
+        if self.stream.waits_for_premature_ready() {
+            return Poll::Pending;
+        }
         let want_flush = self.poll_write(cx)?;
         if want_flush {
             self.poll_flush(cx)?;

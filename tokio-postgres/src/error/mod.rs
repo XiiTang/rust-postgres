@@ -1,7 +1,9 @@
 //! Errors.
 
 use fallible_iterator::FallibleIterator;
-use postgres_protocol::message::backend::{ErrorFields, ErrorResponseBody};
+use postgres_protocol::message::backend::{
+    ErrorFields, ErrorResponseBody, NegotiateProtocolVersionBody,
+};
 use std::error::{self, Error as _Error};
 use std::fmt;
 use std::io;
@@ -86,7 +88,8 @@ pub struct DbError {
 }
 
 impl DbError {
-    pub(crate) fn parse(fields: &mut ErrorFields<'_>) -> io::Result<DbError> {
+    /// Parses the fields of an ErrorResponse or a NoticeResponse.
+    pub fn parse(fields: &mut ErrorFields<'_>) -> io::Result<DbError> {
         let mut severity = None;
         let mut parsed_severity = None;
         let mut code = None;
@@ -337,6 +340,206 @@ pub enum ErrorPosition {
     },
 }
 
+/// A backend message longer than the codec's maximum, refused before it was
+/// buffered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageTooLarge {
+    /// The message's length, its type byte included.
+    pub length: usize,
+    /// The longest message accepted.
+    pub maximum: usize,
+}
+
+impl fmt::Display for MessageTooLarge {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            fmt,
+            "backend message of {} bytes exceeds the maximum of {}",
+            self.length, self.maximum
+        )
+    }
+}
+
+impl error::Error for MessageTooLarge {}
+
+/// A raw ReadyForQuery taken before its request's wire boundary was written.
+#[derive(Debug)]
+pub struct PrematureReadyForQuery;
+
+impl fmt::Display for PrematureReadyForQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ReadyForQuery arrived before the request boundary was written")
+    }
+}
+
+impl error::Error for PrematureReadyForQuery {}
+
+/// A ParameterStatus that could not be decoded at the raw intake.
+#[derive(Debug)]
+pub struct InvalidParameterStatus;
+
+impl fmt::Display for InvalidParameterStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid ParameterStatus")
+    }
+}
+
+impl error::Error for InvalidParameterStatus {}
+
+/// A checked session setting incompatible with a UTF8-only raw connection.
+pub struct IncompatibleClientEncoding(
+    pub(crate) postgres_protocol::message::backend::ParameterStatusBody,
+);
+
+impl IncompatibleClientEncoding {
+    /// The peer's checked input. Error formatting keeps this value private.
+    pub fn value(&self) -> &str {
+        self.0
+            .value()
+            .expect("raw intake checked the parameter value")
+    }
+}
+
+impl fmt::Display for IncompatibleClientEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("current PostgreSQL session requires client_encoding=UTF8")
+    }
+}
+
+impl fmt::Debug for IncompatibleClientEncoding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl error::Error for IncompatibleClientEncoding {}
+
+/// What a startup kept of the server's notices and parameter statuses
+/// outgrew `RawConfig::max_retained`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupTooLarge {
+    /// The bytes kept with the message that outgrew the maximum.
+    pub retained: usize,
+    /// The most bytes a startup keeps.
+    pub maximum: usize,
+}
+
+impl fmt::Display for StartupTooLarge {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            fmt,
+            "startup notices and parameters of {} bytes exceed the maximum of {}",
+            self.retained, self.maximum
+        )
+    }
+}
+
+impl error::Error for StartupTooLarge {}
+
+/// A startup's ParameterStatus messages outnumbered
+/// `RawConfig::max_parameters`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupTooManyParameters {
+    /// The parameters with the one that outnumbered the maximum.
+    pub count: usize,
+    /// The most parameters a startup keeps.
+    pub maximum: usize,
+}
+
+impl fmt::Display for StartupTooManyParameters {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            fmt,
+            "{} startup parameters exceed the maximum of {}",
+            self.count, self.maximum
+        )
+    }
+}
+
+impl error::Error for StartupTooManyParameters {}
+
+/// The server's NegotiateProtocolVersion: it does not support the minor
+/// version or the protocol options the startup message requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolVersionUnsupported {
+    /// The newest minor version of protocol 3 the server supports.
+    pub newest_minor_version: u16,
+    /// The requested protocol options the server did not recognize.
+    pub options: Vec<String>,
+}
+
+impl fmt::Display for ProtocolVersionUnsupported {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            fmt,
+            "server supports protocol 3.{} at most",
+            self.newest_minor_version
+        )
+    }
+}
+
+impl error::Error for ProtocolVersionUnsupported {}
+
+/// Parsed version facts and their original raw frame.
+pub struct RawProtocolVersion {
+    body: NegotiateProtocolVersionBody,
+    /// Number of validated unrecognized protocol options.
+    pub option_count: usize,
+    /// Total text bytes of the validated options.
+    pub option_bytes: usize,
+}
+
+impl RawProtocolVersion {
+    /// The validated message. Its option iterator lends text from the frame.
+    pub fn body(&self) -> &NegotiateProtocolVersionBody {
+        &self.body
+    }
+}
+
+impl fmt::Debug for RawProtocolVersion {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("RawProtocolVersion")
+            .field("newest_minor_version", &self.body.newest_minor_version())
+            .field("option_count", &self.option_count)
+            .finish()
+    }
+}
+
+impl fmt::Display for RawProtocolVersion {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            fmt,
+            "server supports protocol 3.{} at most",
+            self.body.newest_minor_version()
+        )
+    }
+}
+
+impl error::Error for RawProtocolVersion {}
+
+/// What kind of failure an [`Error`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Reading from or writing to the stream failed.
+    Io,
+    /// The server sent a message the client did not expect.
+    UnexpectedMessage,
+    /// A message from the server could not be parsed.
+    Parse,
+    /// The connection is closed.
+    Closed,
+    /// The server sent an ErrorResponse; the cause is a [`DbError`].
+    Db,
+    /// Authentication failed; the cause is the authenticator's error.
+    Authentication,
+    /// The server sent NegotiateProtocolVersion; the cause is a
+    /// [`ProtocolVersionUnsupported`] or a [`RawProtocolVersion`].
+    ProtocolVersion,
+    /// Any other failure.
+    Other,
+}
+
 #[derive(Debug, PartialEq)]
 enum Kind {
     Io,
@@ -358,6 +561,7 @@ enum Kind {
     #[cfg(feature = "runtime")]
     Connect,
     Timeout,
+    ProtocolVersion,
 }
 
 struct ErrorInner {
@@ -367,6 +571,22 @@ struct ErrorInner {
 
 /// An error communicating with the Postgres server.
 pub struct Error(Box<ErrorInner>);
+
+struct RawDbError(ErrorResponseBody);
+
+impl fmt::Debug for RawDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RawDbError")
+    }
+}
+
+impl fmt::Display for RawDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server ErrorResponse")
+    }
+}
+
+impl error::Error for RawDbError {}
 
 impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -401,6 +621,7 @@ impl fmt::Display for Error {
             #[cfg(feature = "runtime")]
             Kind::Connect => fmt.write_str("error connecting to server"),
             Kind::Timeout => fmt.write_str("timeout waiting for server"),
+            Kind::ProtocolVersion => fmt.write_str("protocol version not supported by server"),
         }
     }
 }
@@ -422,6 +643,32 @@ impl Error {
     /// This is a simple convenience method.
     pub fn as_db_error(&self) -> Option<&DbError> {
         self.source().and_then(|e| e.downcast_ref::<DbError>())
+    }
+
+    /// The original server error from one-frame raw I/O.
+    pub fn as_raw_db_error(&self) -> Option<&ErrorResponseBody> {
+        self.source()
+            .and_then(|e| e.downcast_ref::<RawDbError>())
+            .map(|e| &e.0)
+    }
+
+    /// The original version negotiation from one-frame raw I/O.
+    pub fn as_raw_protocol_version(&self) -> Option<&RawProtocolVersion> {
+        self.source().and_then(|e| e.downcast_ref())
+    }
+
+    /// What kind of failure this is.
+    pub fn kind(&self) -> ErrorKind {
+        match self.0.kind {
+            Kind::Io => ErrorKind::Io,
+            Kind::UnexpectedMessage => ErrorKind::UnexpectedMessage,
+            Kind::Parse => ErrorKind::Parse,
+            Kind::Closed => ErrorKind::Closed,
+            Kind::Db => ErrorKind::Db,
+            Kind::Authentication => ErrorKind::Authentication,
+            Kind::ProtocolVersion => ErrorKind::ProtocolVersion,
+            _ => ErrorKind::Other,
+        }
     }
 
     /// Determines if the error was associated with closed connection.
@@ -454,6 +701,10 @@ impl Error {
             Ok(e) => Error::new(Kind::Db, Some(Box::new(e))),
             Err(e) => Error::new(Kind::Parse, Some(Box::new(e))),
         }
+    }
+
+    pub(crate) fn raw_db(error: ErrorResponseBody) -> Error {
+        Error::new(Kind::Db, Some(Box::new(RawDbError(error))))
     }
 
     pub(crate) fn parse(e: io::Error) -> Error {
@@ -495,6 +746,25 @@ impl Error {
 
     pub(crate) fn authentication(e: Box<dyn error::Error + Sync + Send>) -> Error {
         Error::new(Kind::Authentication, Some(e))
+    }
+
+    pub(crate) fn raw_protocol_version(
+        body: NegotiateProtocolVersionBody,
+        option_count: usize,
+        option_bytes: usize,
+    ) -> Error {
+        Error::new(
+            Kind::ProtocolVersion,
+            Some(Box::new(RawProtocolVersion {
+                body,
+                option_count,
+                option_bytes,
+            })),
+        )
+    }
+
+    pub(crate) fn protocol_version(e: ProtocolVersionUnsupported) -> Error {
+        Error::new(Kind::ProtocolVersion, Some(Box::new(e)))
     }
 
     pub(crate) fn config_parse(e: Box<dyn error::Error + Sync + Send>) -> Error {

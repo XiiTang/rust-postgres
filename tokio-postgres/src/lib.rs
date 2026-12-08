@@ -177,6 +177,8 @@ mod maybe_tls_stream;
 mod portal;
 mod prepare;
 mod query;
+pub mod raw;
+mod raw_wire;
 pub mod row;
 mod simple_query;
 #[cfg(feature = "runtime")]
@@ -237,6 +239,8 @@ impl Notification {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AsyncMessage {
+    /// An event from a one-frame raw connection, still owning the read frame.
+    Raw(crate::raw::RawEvent),
     /// A notice.
     ///
     /// Notices use the same format as errors, but aren't "errors" per-se.
@@ -245,6 +249,13 @@ pub enum AsyncMessage {
     ///
     /// Connections can subscribe to notifications with the `LISTEN` command.
     Notification(Notification),
+    /// A run-time parameter's new value, reported outside any raw exchange.
+    Parameter {
+        /// The parameter's name.
+        name: String,
+        /// Its value.
+        value: String,
+    },
 }
 
 /// Message returned by the `SimpleQuery` stream.
