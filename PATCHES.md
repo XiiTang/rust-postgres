@@ -16,8 +16,12 @@ existing APIs is unchanged.
 Removed entries: `raw::connect_raw_with` (the startup on the standard framed
 wire) and `raw::connect_raw_frames` (one-frame I/O without the UTF8 encoding
 check) had no Boundless caller. Their startup regressions in `tests/raw.rs`
-drive `connect_raw_frames_utf8`. Upstream's ordinary connection still builds
-the standard wire.
+drive `connect_raw_frames_utf8` and assert its answers: a NegotiateProtocolVersion
+is reported by its raw version facts, a malformed ParameterStatus by
+`InvalidParameterStatus`, a startup ErrorResponse by `Error::as_raw_db_error`,
+and idle ParameterStatus as a raw event. The NegotiateProtocolVersion case
+of `connect_raw_with` is covered by `one_frame_startup_keeps_the_raw_version_facts`.
+Upstream's ordinary connection still builds the standard wire.
 
 Changes:
 
@@ -45,14 +49,15 @@ Changes:
   after `client_encoding=UTF8`, with no user name derived from the operating
   system; passes every authentication request, AuthenticationOk included, to
   the caller's `Authenticate` and frames its answer; ends at
-  NegotiateProtocolVersion with `ProtocolVersionUnsupported`; and returns the
+  NegotiateProtocolVersion with its raw version facts
+  (`Error::as_raw_protocol_version`); and returns the
   process ID, the whole cancel key, the parameters and the notices in order.
   What it keeps of them is bounded by `RawConfig::max_retained`: past it the
   startup fails with a parse error whose cause is `StartupTooLarge`. A failed
   startup returns `StartupFailure`: the error with the parameters and notices
   kept before it, never the cancel key.
   Regression: `startup_requests_the_minor_version_and_reports_the_whole_key`,
-  `negotiate_protocol_version_ends_the_startup`,
+  `one_frame_startup_keeps_the_raw_version_facts`,
   `startup_notices_and_parameters_past_the_maximum_end_the_startup`,
   `a_failed_startup_keeps_what_it_read`.
 - **Raw exchanges.** `Client::exchange` writes a request's initial messages and

@@ -6,8 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_postgres::error::{
-    ErrorKind, MessageTooLarge, ProtocolVersionUnsupported, StartupTooLarge,
-    StartupTooManyParameters,
+    ErrorKind, MessageTooLarge, StartupTooLarge, StartupTooManyParameters,
 };
 use tokio_postgres::raw::{
     Authenticate, AuthenticationRequest, AuthenticationResponse, BoxError, RawConfig,
@@ -163,30 +162,6 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
         [("server_version".to_owned(), "18.6".to_owned())]
     );
     assert_eq!(startup.notices[0].message(), "welcome");
-}
-
-#[tokio::test]
-async fn negotiate_protocol_version_ends_the_startup() {
-    let (client_side, mut peer) = tokio::io::duplex(1 << 16);
-    let server = tokio::spawn(async move {
-        read_startup(&mut peer).await;
-        let mut body = (3u32 << 16).to_be_bytes().to_vec();
-        body.extend_from_slice(&0i32.to_be_bytes());
-        peer.write_all(&message(b'v', &body)).await.unwrap();
-        peer
-    });
-    let error = connect_raw_frames_utf8(client_side, &config(2, 1 << 16), &mut Recorder::default())
-        .await
-        .err()
-        .unwrap()
-        .error;
-    server.await.unwrap();
-    assert_eq!(error.kind(), ErrorKind::ProtocolVersion);
-    let unsupported = std::error::Error::source(&error)
-        .unwrap()
-        .downcast_ref::<ProtocolVersionUnsupported>()
-        .unwrap();
-    assert_eq!(unsupported.newest_minor_version, 0);
 }
 
 #[tokio::test]
@@ -436,7 +411,7 @@ async fn malformed_startup_parameter_keeps_parse_precedence() {
         assert!(
             io.get_ref()
                 .unwrap()
-                .downcast_ref::<std::str::Utf8Error>()
+                .downcast_ref::<tokio_postgres::error::InvalidParameterStatus>()
                 .is_some()
         );
     }
@@ -489,7 +464,16 @@ async fn a_failed_startup_keeps_what_it_read() {
             assert_eq!(failed.error.kind(), ErrorKind::Closed);
         } else {
             assert_eq!(failed.error.kind(), ErrorKind::Db);
-            assert_eq!(failed.error.as_db_error().unwrap().code().code(), "53300");
+            use fallible_iterator::FallibleIterator;
+            let code = failed
+                .error
+                .as_raw_db_error()
+                .unwrap()
+                .fields()
+                .find(|field| Ok(field.type_() == b'C'))
+                .unwrap()
+                .unwrap();
+            assert_eq!(code.value(), "53300");
         }
     }
 }
@@ -555,8 +539,15 @@ async fn an_exchange_reads_its_notices_and_errors_in_order_and_holds_the_writer(
             futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await
         {
             match message.unwrap() {
-                AsyncMessage::Parameter { name, value } => received.push(format!("{name}={value}")),
-                AsyncMessage::Notice(notice) => received.push(notice.message().to_owned()),
+                AsyncMessage::Raw(event) => match event.message() {
+                    Message::ParameterStatus(status) => received.push(format!(
+                        "{}={}",
+                        status.name().unwrap(),
+                        status.value().unwrap()
+                    )),
+                    Message::NoticeResponse(_) => received.push("notice".to_owned()),
+                    _ => {}
+                },
                 _ => {}
             }
         }
