@@ -17,7 +17,7 @@ Removed entries: `raw::connect_raw_with` (the startup on the standard framed
 wire) and `raw::connect_raw_frames` (one-frame I/O without the UTF8 encoding
 check) had no Boundless caller. Their startup regressions in `tests/raw.rs`
 drive `connect_raw_frames_utf8` and assert its answers: a NegotiateProtocolVersion
-is reported by its raw version facts, a malformed ParameterStatus by
+is reported on strict refusal by its raw version facts, a malformed ParameterStatus by
 `InvalidParameterStatus`, a startup ErrorResponse by `Error::as_raw_db_error`,
 and idle ParameterStatus as a raw event. The NegotiateProtocolVersion case
 of `connect_raw_with` is covered by `one_frame_startup_keeps_the_raw_version_facts`.
@@ -48,7 +48,7 @@ Changes:
   on a supplied, already secured stream: it sends the configured parameters
   after `client_encoding=UTF8`, with no user name derived from the operating
   system; passes every authentication request, AuthenticationOk included, to
-  the caller's `Authenticate` and frames its answer; ends at
+  the caller’s `Authenticate` and frames its answer; rejects unsupported
   NegotiateProtocolVersion with its raw version facts
   (`Error::as_raw_protocol_version`); and returns the
   process ID, the whole cancel key, the parameters and the notices in order.
@@ -206,7 +206,7 @@ Boundless uses `raw::connect_raw_frames_utf8` for its authenticated
 supplied stream. The fork checks the selected size against the five-byte header before
 allocating one frame. The live response gate leaves the peer unread until
 there is queue room. A progress-observed exchange requests 32 slots and the
-single sender adds one. Idle errors and startup version negotiation leave the
+single sender adds one. Idle errors and refused startup version negotiation leave the
 library in their raw forms, so optional host projection cannot replace a
 known protocol failure. `RawResponses::next_with_len` reports the complete
 frame size and `Message::retains_frame` identifies views that keep it alive.
@@ -269,3 +269,22 @@ The raw scripted tests cover a Ready type byte before a newly runnable Sync,
 and incompatible startup and idle settings before queued SQL.
 
 Qualification on Windows with Rust 1.97.0. Nextest compiled the fork from `c114947` and passed 52 PostgreSQL protocol and raw-transport tests (pool `rt-aa68ab0517eb4accae518a8ec8fe6950`). Standalone strict Clippy passed for the raw standalone build with default features disabled. The ReadyForQuery status-byte regression ran in the same suite.
+
+## Selecting protocol 3.0 during a raw 3.2 startup
+
+Boundless `src/protocols/postgresql/connect.rs` requests 3.2 when the Program
+omits a version. Upstream starts at 3.0. The raw entry previously ended on
+every negotiation message, so an older server's valid 3.0 offer stopped
+authentication. With `negotiate_3_0` enabled, take one option-free offer of
+3.0 before authentication and continue on the same stream. Keep the selected
+minor on success and failure. Exact requests and unsupported offers retain
+the original version error. A duplicate or late negotiation is unexpected.
+A negative option count cannot establish an empty list. The raw startup
+reader enforces a four-byte key at 3.0 before the driver can use it to
+cancel. The shared parser still bounds keys at 4–256 bytes. No extra startup,
+password replay, retry, timeout or shutdown change.
+
+Regression tests include
+`optional_minor_continues_one_startup_and_uses_the_selected_key_format`,
+`one_frame_startup_keeps_the_raw_version_facts` and
+`startup_requests_the_minor_version_and_reports_the_whole_key`.

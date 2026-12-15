@@ -94,6 +94,7 @@ fn config(minor_version: u16, max_message: usize) -> RawConfig {
     RawConfig {
         parameters: vec![("user".into(), "alice".into())],
         minor_version,
+        negotiate_3_0: false,
         max_message,
         max_retained: 1 << 16,
         max_parameters: 16,
@@ -155,6 +156,7 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
         recorder.requests,
         ["Md5Password { salt: [115, 97, 108, 116] }", "Ok"]
     );
+    assert_eq!(startup.minor_version, 2);
     assert_eq!(startup.process_id, 9);
     assert_eq!(startup.secret_key, [3; 32]);
     assert_eq!(
@@ -743,5 +745,57 @@ async fn incompatible_encoding_at_intake_precedes_any_queued_sql() {
                 .value(),
             "LATIN1"
         );
+    }
+}
+
+#[tokio::test]
+async fn optional_minor_continues_one_startup_and_uses_the_selected_key_format() {
+    for case in [
+        "accept",
+        "long key",
+        "duplicate",
+        "negative count",
+        "options",
+    ] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut offer = (3u32 << 16).to_be_bytes().to_vec();
+        let count = match case {
+            "negative count" => -1i32,
+            "options" => 1,
+            _ => 0,
+        };
+        offer.extend(count.to_be_bytes());
+        if case == "options" {
+            offer.extend(cstr("_pq_.unsupported"));
+        }
+        let mut frames = message(b'v', &offer);
+        if case == "duplicate" {
+            frames.extend(message(b'v', &offer));
+        }
+        frames.extend(message(b'R', &0i32.to_be_bytes()));
+        let key = if case == "long key" { 5 } else { 4 };
+        frames.extend(message(b'K', &vec![7; key + 4]));
+        frames.extend(ready());
+        peer.write_all(&frames).await.unwrap();
+        let mut options = config(2, 4096);
+        options.negotiate_3_0 = true;
+        let mut auth = Recorder::default();
+        let result = connect_raw_frames_utf8(client, &options, &mut auth).await;
+        assert_eq!(&read_startup(&mut peer).await[..4], &[0, 3, 0, 2]);
+        if case == "accept" {
+            let (_, _, startup) = result.unwrap();
+            assert_eq!(startup.minor_version, 0);
+            assert_eq!(startup.secret_key, [7; 4]);
+            assert_eq!(auth.requests, ["Ok"]);
+        } else {
+            let failure = result.err().expect("invalid startup");
+            if case == "long key" {
+                assert_eq!(auth.requests, ["Ok"]);
+                assert_eq!(failure.minor_version, 0);
+            } else {
+                assert!(auth.requests.is_empty());
+            }
+        }
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 }

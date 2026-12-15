@@ -286,6 +286,12 @@ impl Message {
                 }
                 let newest_minor_version = version as u16;
                 let len = buf.read_i32::<BigEndian>()?;
+                if len < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "negative protocol option count",
+                    ));
+                }
                 let storage = buf.read_all();
                 Message::NegotiateProtocolVersion(NegotiateProtocolVersionBody {
                     newest_minor_version,

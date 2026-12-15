@@ -87,6 +87,8 @@ pub struct RawConfig {
     pub parameters: Vec<(String, String)>,
     /// The minor version of protocol 3 the startup message requests.
     pub minor_version: u16,
+    /// Allow one option-free 3.0 offer before authentication on a 3.2 startup.
+    pub negotiate_3_0: bool,
     /// The longest backend message accepted, its type byte included.
     pub max_message: usize,
     /// The most bytes of notice fields and parameter statuses the startup
@@ -166,6 +168,8 @@ pub trait Authenticate: Send {
 /// What the server reported while the connection started.
 #[derive(Debug)]
 pub struct Startup {
+    /// Protocol 3 minor version in effect after negotiation.
+    pub minor_version: u16,
     /// The backend's process ID.
     pub process_id: i32,
     /// The whole cancel key: 4 bytes under protocol 3.0, up to 256 under 3.2.
@@ -180,6 +184,8 @@ pub struct Startup {
 /// The cancel key is not kept.
 #[derive(Debug)]
 pub struct StartupFailure {
+    /// Protocol 3 minor version in effect before this failure.
+    pub minor_version: u16,
     /// Why the startup failed.
     pub error: Error,
     /// Each ParameterStatus kept before the failure, in order.
@@ -256,6 +262,7 @@ where
 {
     let mut notices = Vec::new();
     let mut retained = Retained {
+        minor_version: config.minor_version,
         bytes: 0,
         maximum: config.max_retained,
         parameters: Vec::new(),
@@ -267,6 +274,7 @@ where
             client,
             connection,
             Startup {
+                minor_version: retained.minor_version,
                 process_id,
                 secret_key,
                 parameters: retained.parameters,
@@ -274,6 +282,7 @@ where
             },
         )),
         Err(error) => Err(StartupFailure {
+            minor_version: retained.minor_version,
             error,
             parameters: retained.parameters,
             notices,
@@ -326,6 +335,7 @@ where
         .map_err(Error::encode)?;
     reader.send(buf).await?;
 
+    let mut may_negotiate = true;
     loop {
         let message = reader.next().await?;
         let request = match &message {
@@ -361,12 +371,24 @@ where
                 method: "gss_continue",
             },
             Message::NegotiateProtocolVersion(body) => {
+                if !may_negotiate {
+                    return Err(Error::unexpected_message());
+                }
                 let mut options = body.options();
                 let mut count = 0usize;
                 let mut bytes = 0usize;
                 while let Some(option) = options.next().map_err(Error::parse)? {
                     count += 1;
                     bytes = bytes.saturating_add(option.len());
+                }
+                if config.negotiate_3_0
+                    && config.minor_version == 2
+                    && body.newest_minor_version() == 0
+                    && count == 0
+                {
+                    retained.minor_version = 0;
+                    may_negotiate = false;
+                    continue;
                 }
                 if retained.raw {
                     let Message::NegotiateProtocolVersion(body) = message else {
@@ -396,6 +418,7 @@ where
             }
             _ => return Err(Error::unexpected_message()),
         };
+        may_negotiate = false;
         let accepted = matches!(request, AuthenticationRequest::Ok);
         let response = authenticate
             .authenticate(request)
@@ -437,6 +460,12 @@ where
     loop {
         match reader.next().await? {
             Message::BackendKeyData(body) => {
+                if retained.minor_version == 0 && body.secret_key_bytes().len() != 4 {
+                    return Err(Error::parse(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "protocol 3.0 requires a four-byte cancel key",
+                    )));
+                }
                 process_id = body.process_id();
                 secret_key = body.secret_key_bytes().to_vec();
             }
@@ -467,6 +496,7 @@ where
 /// The bytes a startup keeps and the parameters it keeps, and their bounds.
 /// Parameters are added only through [`Retained::parameter`].
 struct Retained {
+    minor_version: u16,
     bytes: usize,
     maximum: usize,
     parameters: Vec<(String, String)>,
