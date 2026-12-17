@@ -475,7 +475,7 @@ async fn a_failed_startup_keeps_what_it_read() {
                 .find(|field| Ok(field.type_() == b'C'))
                 .unwrap()
                 .unwrap();
-            assert_eq!(code.value(), "53300");
+            assert_eq!(code.value_bytes(), b"53300");
         }
     }
 }
@@ -540,8 +540,8 @@ async fn an_exchange_reads_its_notices_and_errors_in_order_and_holds_the_writer(
         while let Some(message) =
             futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await
         {
-            match message.unwrap() {
-                AsyncMessage::Raw(event) => match event.message() {
+            if let AsyncMessage::Raw(event) = message.unwrap() {
+                match event.message() {
                     Message::ParameterStatus(status) => received.push(format!(
                         "{}={}",
                         status.name().unwrap(),
@@ -549,8 +549,7 @@ async fn an_exchange_reads_its_notices_and_errors_in_order_and_holds_the_writer(
                     )),
                     Message::NoticeResponse(_) => received.push("notice".to_owned()),
                     _ => {}
-                },
-                _ => {}
+                }
             }
         }
         received
