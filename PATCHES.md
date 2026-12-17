@@ -27,9 +27,8 @@ Changes:
 
 - **Protocol 3.2 keys and negotiation** (postgres-protocol). `BackendKeyData`
   keeps the whole cancel key, 4 to 256 bytes, refusing any other length;
-  `NegotiateProtocolVersion` is parsed, its version read whole, the major in the
-  high 16 bits, as servers send it (PostgreSQL 14 sends 3.0) and libpq reads it,
-  and a major other than 3 refused; `startup_message_with_version` names the
+  `NegotiateProtocolVersion` accepts the specified minor or the packed
+  version with major 3 sent by PostgreSQL. `startup_message_with_version` names the
   requested minor version and `cancel_request_with_key` sends the whole key.
   Regression: `backend_key_data_*`, `negotiate_protocol_version_*`,
   `startup_message_names_the_requested_minor_version`,

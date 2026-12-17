@@ -751,13 +751,15 @@ async fn incompatible_encoding_at_intake_precedes_any_queued_sql() {
 async fn optional_minor_continues_one_startup_and_uses_the_selected_key_format() {
     for case in [
         "accept",
+        "minor only",
         "long key",
         "duplicate",
         "negative count",
         "options",
     ] {
         let (client, mut peer) = tokio::io::duplex(4096);
-        let mut offer = (3u32 << 16).to_be_bytes().to_vec();
+        let version = if case == "minor only" { 0 } else { 3u32 << 16 };
+        let mut offer = version.to_be_bytes().to_vec();
         let count = match case {
             "negative count" => -1i32,
             "options" => 1,
@@ -781,7 +783,7 @@ async fn optional_minor_continues_one_startup_and_uses_the_selected_key_format()
         let mut auth = Recorder::default();
         let result = connect_raw_frames_utf8(client, &options, &mut auth).await;
         assert_eq!(&read_startup(&mut peer).await[..4], &[0, 3, 0, 2]);
-        if case == "accept" {
+        if matches!(case, "accept" | "minor only") {
             let (_, _, startup) = result.unwrap();
             assert_eq!(startup.minor_version, 0);
             assert_eq!(startup.secret_key, [7; 4]);

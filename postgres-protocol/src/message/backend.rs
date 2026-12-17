@@ -275,10 +275,10 @@ impl Message {
                 })
             }
             NEGOTIATE_PROTOCOL_VERSION_TAG => {
-                // The whole version, the major in its high 16 bits, as every
-                // server sends it and libpq reads it.
+                // The specification names the minor alone. PostgreSQL
+                // sends FrontendProtocol with major 3 in the high bits.
                 let version = buf.read_u32::<BigEndian>()?;
-                if version >> 16 != 3 {
+                if !matches!(version >> 16, 0 | 3) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "NegotiateProtocolVersion names a protocol other than 3",
@@ -1116,8 +1116,10 @@ mod tests {
             buf.extend_from_slice(&body);
             Message::parse(&mut buf)
         };
-        // PostgreSQL 14 sends PG_PROTOCOL_LATEST, 3.0; a major other than 3
-        // is refused.
+        let Ok(Some(Message::NegotiateProtocolVersion(minor))) = negotiated(0) else {
+            panic!("missing minor-only negotiation");
+        };
+        assert_eq!(minor.newest_minor_version(), 0);
         assert!(negotiated(2 << 16).is_err());
         let Ok(Some(Message::NegotiateProtocolVersion(negotiated))) = negotiated(3 << 16) else {
             panic!("not NegotiateProtocolVersion");
