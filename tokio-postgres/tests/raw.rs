@@ -140,7 +140,7 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
         reply.extend(message(b'K', &[&9i32.to_be_bytes()[..], &[3; 32]].concat()));
         reply.extend(parameter("server_version", "18.6"));
         reply.extend(notice("welcome"));
-        reply.extend(ready());
+        reply.extend(message(b'Z', b"T"));
         peer.write_all(&reply).await.unwrap();
         peer
     });
@@ -157,6 +157,7 @@ async fn startup_requests_the_minor_version_and_reports_the_whole_key() {
         ["Md5Password { salt: [115, 97, 108, 116] }", "Ok"]
     );
     assert_eq!(startup.minor_version, 2);
+    assert_eq!(startup.transaction_status, b'T');
     assert_eq!(startup.process_id, 9);
     assert_eq!(startup.secret_key, [3; 32]);
     assert_eq!(

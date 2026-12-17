@@ -168,6 +168,8 @@ pub trait Authenticate: Send {
 /// What the server reported while the connection started.
 #[derive(Debug)]
 pub struct Startup {
+    /// Transaction status from the initial ReadyForQuery.
+    pub transaction_status: u8,
     /// Protocol 3 minor version in effect after negotiation.
     pub minor_version: u16,
     /// The backend's process ID.
@@ -270,10 +272,11 @@ where
         raw: matches!(&wire, Wire::Raw(_)),
     };
     match start(wire, config, authenticate, &mut retained, &mut notices).await {
-        Ok((client, connection, process_id, secret_key)) => Ok((
+        Ok((client, connection, process_id, secret_key, transaction_status)) => Ok((
             client,
             connection,
             Startup {
+                transaction_status,
                 minor_version: retained.minor_version,
                 process_id,
                 secret_key,
@@ -298,7 +301,7 @@ async fn start<S>(
     authenticate: &mut dyn Authenticate,
     retained: &mut Retained,
     notices: &mut Vec<DbError>,
-) -> Result<(Client, Connection<S, NoTlsStream>, i32, Vec<u8>), Error>
+) -> Result<(Client, Connection<S, NoTlsStream>, i32, Vec<u8>, u8), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -457,7 +460,7 @@ where
 
     let mut process_id = 0;
     let mut secret_key = Vec::new();
-    loop {
+    let transaction_status = loop {
         match reader.next().await? {
             Message::BackendKeyData(body) => {
                 if retained.minor_version == 0 && body.secret_key_bytes().len() != 4 {
@@ -471,11 +474,11 @@ where
             }
             Message::ParameterStatus(body) => retained.parameter(&body)?,
             Message::NoticeResponse(body) => retained.notice(&body, notices)?,
-            Message::ReadyForQuery(_) => break,
+            Message::ReadyForQuery(body) => break body.status(),
             Message::ErrorResponse(body) => return Err(retained.error(body)),
             _ => return Err(Error::unexpected_message()),
         }
-    }
+    };
 
     let (sender, receiver) = mpsc::unbounded();
     let first_word = secret_key
@@ -490,7 +493,13 @@ where
     );
     // The codec ends a batch at ReadyForQuery, so nothing read is left over.
     let connection = Connection::new(reader.inner, VecDeque::new(), None, receiver);
-    Ok((client, connection, process_id, secret_key))
+    Ok((
+        client,
+        connection,
+        process_id,
+        secret_key,
+        transaction_status,
+    ))
 }
 
 /// The bytes a startup keeps and the parameters it keeps, and their bounds.

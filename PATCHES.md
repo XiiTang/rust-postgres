@@ -50,7 +50,8 @@ Changes:
   the caller’s `Authenticate` and frames its answer; rejects unsupported
   NegotiateProtocolVersion with its raw version facts
   (`Error::as_raw_protocol_version`); and returns the
-  process ID, the whole cancel key, the parameters and the notices in order.
+  initial ReadyForQuery status, process ID, the whole cancel key, the parameters
+  and the notices in order.
   What it keeps of them is bounded by `RawConfig::max_retained`: past it the
   startup fails with a parse error whose cause is `StartupTooLarge`. A failed
   startup returns `StartupFailure`: the error with the parameters and notices
@@ -287,3 +288,14 @@ Regression tests include
 `optional_minor_continues_one_startup_and_uses_the_selected_key_format`,
 `one_frame_startup_keeps_the_raw_version_facts` and
 `startup_requests_the_minor_version_and_reports_the_whole_key`.
+
+## Startup transaction state
+
+Upstream connect_raw discards the initial ReadyForQuery status.
+Boundless src/protocols/postgresql/mod.rs seeds the session reservation
+from raw::Startup so transaction.rs can refuse a managed BEGIN while the
+server reports an existing or failed transaction. The raw reader returns
+the status already checked by the decoder. Startup errors and cleanup
+are unchanged. The scripted test
+`startup_requests_the_minor_version_and_reports_the_whole_key` checks
+that the initial T reaches the caller.
