@@ -65,8 +65,8 @@ Changes:
   which holds the write side until dropped, and `RawResponses`, every backend
   message through ReadyForQuery, ErrorResponse included. NoticeResponse and
   ParameterStatus arriving while a raw exchange is in flight are among its
-  responses; otherwise they are `AsyncMessage::Notice` and the new
-  `AsyncMessage::Parameter`. A raw connection keeps no parameter cache, so
+  responses. On an idle raw connection, both arrive as
+  `AsyncMessage::Raw`. A raw connection keeps no parameter cache, so
   `Connection::parameter` is `None` and a server cannot grow it; upstream
   connections keep theirs. `Error::kind` names the failure kind and
   `DbError::parse` is public. Regression:
