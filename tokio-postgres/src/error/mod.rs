@@ -76,6 +76,9 @@ pub struct DbError {
     detail: Option<String>,
     hint: Option<String>,
     position: Option<ErrorPosition>,
+    // Only fields outside the selected cursor need separate storage.
+    extra_internal_position: Option<u32>,
+    extra_internal_query: Option<String>,
     where_: Option<String>,
     schema: Option<String>,
     table: Option<String>,
@@ -174,10 +177,10 @@ impl DbError {
             hint,
             position: match normal_position {
                 Some(position) => Some(ErrorPosition::Original(position)),
-                None => match internal_position {
+                None => match internal_position.take() {
                     Some(position) => Some(ErrorPosition::Internal {
                         position,
-                        query: internal_query.ok_or_else(|| {
+                        query: internal_query.take().ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 "`q` field missing but `p` field present",
@@ -187,6 +190,8 @@ impl DbError {
                     None => None,
                 },
             },
+            extra_internal_position: internal_position,
+            extra_internal_query: internal_query,
             where_,
             schema,
             table,
@@ -244,6 +249,22 @@ impl DbError {
     /// or an internally generated query.
     pub fn position(&self) -> Option<&ErrorPosition> {
         self.position.as_ref()
+    }
+
+    /// The internal cursor position, even when the original cursor takes precedence.
+    pub fn internal_position(&self) -> Option<u32> {
+        match self.position() {
+            Some(ErrorPosition::Internal { position, .. }) => Some(*position),
+            _ => self.extra_internal_position,
+        }
+    }
+
+    /// The failed internal statement, including reports without a cursor.
+    pub fn internal_query(&self) -> Option<&str> {
+        match self.position() {
+            Some(ErrorPosition::Internal { query, .. }) => Some(query),
+            _ => self.extra_internal_query.as_deref(),
+        }
     }
 
     /// An indication of the context in which the error occurred.

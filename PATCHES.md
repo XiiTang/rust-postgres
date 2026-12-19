@@ -299,3 +299,13 @@ the status already checked by the decoder. Startup errors and cleanup
 are unchanged. The scripted test
 `startup_requests_the_minor_version_and_reports_the_whole_key` checks
 that the initial T reaches the caller.
+
+## Internal diagnostic fields
+
+Boundless PostgreSQL Report::of and projection_bytes need the internal query
+even without a cursor, and both internal fields when the original position
+wins. Startup notices already arrive as DbError. Its internal_query and
+internal_position accessors expose these fields without duplicating query
+text. Upstream position selection and parse errors stay unchanged.
+The raw test internal_diagnostics_are_independent_of_the_selected_cursor
+covers a standalone query, both positions and the internal cursor alone.

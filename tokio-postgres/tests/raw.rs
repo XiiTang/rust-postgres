@@ -801,3 +801,32 @@ async fn optional_minor_continues_one_startup_and_uses_the_selected_key_format()
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 }
+
+#[test]
+fn internal_diagnostics_are_independent_of_the_selected_cursor() {
+    use tokio_postgres::error::{DbError, ErrorPosition};
+    for (positions, original, internal) in [
+        ("", None, None),
+        ("P3\0p8\0", Some(3), Some(8)),
+        ("p8\0", None, Some(8)),
+    ] {
+        let fields = format!("SERROR\0C42703\0Mmissing\0{positions}qSELECT missing\0\0");
+        let Message::ErrorResponse(body) =
+            Message::parse_frame(message(b'E', fields.as_bytes()).into()).unwrap()
+        else {
+            panic!("expected ErrorResponse")
+        };
+        let error = DbError::parse(&mut body.fields()).unwrap();
+        assert_eq!(error.internal_query(), Some("SELECT missing"));
+        assert_eq!(error.internal_position(), internal);
+        assert_eq!(
+            error.position().cloned(),
+            original
+                .map(ErrorPosition::Original)
+                .or_else(|| internal.map(|position| ErrorPosition::Internal {
+                    position,
+                    query: "SELECT missing".into()
+                }))
+        );
+    }
+}
